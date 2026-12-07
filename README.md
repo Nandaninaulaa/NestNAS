@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo-mark.svg" width="104" alt="NestNAS logo"></p>
+<p align="center"><img src="assets/logo.png" width="220" alt="NestNAS"></p>
 
 <h1 align="center">NestNAS</h1>
 
@@ -93,6 +93,7 @@ NestNAS is aimed at people who want a private cloud without becoming a system ad
 | **Desktop app** | The same dashboard in its own window (Linux package) |
 | **External drives** | Choose a USB or external drive as storage; [unplug and replug freely](#using-an-external-drive) |
 | **Change the storage location** | Settings, Storage location: pick another folder or drive and NestNAS copies everything there, checks the copy, and switches over. The old copy is kept unless you ask to delete it |
+| **Network** | Shows the network the NAS is on (Wi-Fi name, its address, the router) and the other devices on it, including which ones are using NestNAS and who is signed in. *Look for devices* checks the whole home network; nothing leaves it |
 | **Remote access** | Guided Tailscale setup, no port forwarding |
 
 ## Install
@@ -107,6 +108,18 @@ irm https://raw.githubusercontent.com/Saransh-Jainbu/nestnas/main/install.ps1 | 
 ```
 
 **Or download** the single-file program for your system from the [latest release](https://github.com/Saransh-Jainbu/nestnas/releases/latest), then run `nestnas service install`. Linux builds are fully static, so they run on any distribution.
+
+| Your device | File |
+|---|---|
+| Windows PC (Intel or AMD) | `nestnas-windows-amd64.exe` |
+| Windows on ARM (Snapdragon laptops) | `nestnas-windows-arm64.exe` |
+| Mac with Apple silicon (M1 and later) | `nestnas-macos-arm64` |
+| Mac with Intel | `nestnas-macos-amd64` |
+| Linux PC or laptop | `nestnas-linux-amd64` (or the desktop app `nestnas_<version>_amd64.deb`) |
+| Raspberry Pi 3, 4, 5 (64-bit system), other ARM boards | `nestnas-linux-arm64` |
+| Raspberry Pi with a 32-bit system, Pi Zero, older ARM boards | `nestnas-linux-arm` |
+
+Phones and tablets don't run NestNAS; they use it: open the address in the browser and add it to the home screen.
 
 **Or build it** (Go 1.18 or newer):
 
