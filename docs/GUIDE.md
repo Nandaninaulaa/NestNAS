@@ -91,6 +91,16 @@ The quickest way: open **Connect & security** on the laptop and scan its two QR 
 
 The certificate is a one-time step per device. NestNAS uses its own certificate authority, limited to private network addresses, so traffic on your Wi-Fi is encrypted. The **Connect & security** tab has the steps for every system and the fingerprint to compare.
 
+### Open without warnings (optional)
+
+By default each new device installs NestNAS's certificate once. To skip that, give NestNAS a free name from [DuckDNS](https://www.duckdns.org):
+
+1. Sign in at duckdns.org (with Google, GitHub or another account it offers).
+2. Type a name such as `myhome`, press **add domain**, and copy the token shown at the top of the page.
+3. In **Connect & security → Open without warnings**, paste the name and token, then **Turn on**.
+
+NestNAS points `myhome.duckdns.org` to the laptop's home-network address and gets a certificate from Let's Encrypt, which every phone and browser already trusts. Then open `https://myhome.duckdns.org:8443`: no warning, nothing to install, and the QR code uses this address. NestNAS renews the certificate and updates the address by itself. The IP addresses keep using NestNAS's own certificate. A few routers block names that point to a home address (DNS rebinding protection); on those networks, use the certificate steps above.
+
 Away from home, use [Tailscale](https://tailscale.com) (free). The Connect & security tab walks you through it. Never port-forward NestNAS to the internet.
 
 ## Network drive (WebDAV)
