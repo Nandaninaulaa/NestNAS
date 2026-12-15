@@ -46,6 +46,7 @@ type monitor struct {
 	lastIn  int64
 	lastOut int64
 	lastAt  time.Time
+	macCPU  macCPUProbe
 	lastCPU [2]uint64 // busy, total
 	lastDev string
 	lastDS  diskStat
@@ -636,9 +637,46 @@ func healthAlerts(d driveReport, cpuT *float64, memPct float64, bat batteryInfo)
 	return out
 }
 
+// macCPUProbe is protected by monitor.mu. Only Health requests launch top.
+// Multiple viewers share one measurement per dashboard refresh interval.
+type macCPUProbe struct {
+	running bool
+	started time.Time
+	value   *float64
+}
+
+const macCPUPoll = 2 * time.Second
+
+func (m *monitor) requestMacCPU(read func() (float64, bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.macCPU.running || time.Since(m.macCPU.started) < macCPUPoll {
+		return
+	}
+	// A new visit must not revive a result from a previous visit.
+	m.macCPU.value = m.macCPU.latest(time.Now())
+	m.macCPU.running = true
+	m.macCPU.started = time.Now()
+	go func() {
+		percent, ok := read()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.macCPU.running = false
+		m.macCPU.value = nil
+		if ok {
+			m.macCPU.value = &percent
+		}
+	}()
+}
+
+func (p macCPUProbe) latest(now time.Time) *float64 {
+	if now.Sub(p.started) >= 2*macCPUPoll {
+		return nil
+	}
+	return p.value
+}
+
 func (s *Server) sample() {
-	// Platform tools can wait for a measurement interval. Keep the history lock free.
-	percent, hasPercent := osCPUPercent()
 	now := time.Now()
 	in, out := atomic.LoadInt64(&s.mon.in), atomic.LoadInt64(&s.mon.out)
 	s.mon.mu.Lock()
@@ -667,8 +705,8 @@ func (s *Server) sample() {
 			}
 		}
 	}
-	if hasPercent {
-		sm.CPU = &percent
+	if runtime.GOOS == "darwin" {
+		sm.CPU = s.mon.macCPU.latest(now)
 	} else if busy, total, ok := readCPU(); ok {
 		lastBusy, lastTotal := s.mon.lastCPU[0], s.mon.lastCPU[1]
 		if lastTotal != 0 && total > lastTotal && busy >= lastBusy && busy-lastBusy <= total-lastTotal {
@@ -685,7 +723,9 @@ func (s *Server) sample() {
 }
 
 func (s *Server) monitorLoop() {
+	s.mon.mu.Lock()
 	s.mon.started = time.Now()
+	s.mon.mu.Unlock()
 	t := time.NewTicker(time.Second)
 	for range t.C {
 		s.sample()
@@ -723,6 +763,9 @@ func avgCPU(hist []monSample) *float64 {
 }
 
 func (s *Server) monitorAPI(w http.ResponseWriter, r *http.Request, u config.User) {
+	if runtime.GOOS == "darwin" {
+		s.mon.requestMacCPU(osCPUPercent)
+	}
 	now := time.Now()
 	drive := s.driveInfo(now)
 	s.mon.mu.Lock()

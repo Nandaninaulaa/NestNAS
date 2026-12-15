@@ -33,8 +33,9 @@ func parseMacCPU(out string) (float64, bool) {
 }
 
 func parseMacMemory(total uint64, out string) (uint64, uint64, bool) {
-	var pageSize, free, inactive uint64
-	var hasFree, hasInactive bool
+	// Count physical compressor pages, not the uncompressed pages they represent.
+	pages := map[string]uint64{}
+	var pageSize uint64
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		if _, size, ok := strings.Cut(line, "page size of "); ok {
@@ -44,28 +45,29 @@ func parseMacMemory(total uint64, out string) (uint64, uint64, bool) {
 			}
 		}
 		key, value, ok := strings.Cut(line, ":")
-		if !ok || (key != "Pages free" && key != "Pages inactive") {
+		if !ok {
 			continue
 		}
-		count, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(value), "."), 10, 64)
-		if err != nil {
+		switch key {
+		case "Anonymous pages", "Pages wired down", "Pages occupied by compressor":
+			count, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(value), "."), 10, 64)
+			if err != nil {
+				return 0, 0, false
+			}
+			pages[key] = count
+		}
+	}
+	if pageSize == 0 || pageSize > total || len(pages) != 3 {
+		return 0, 0, false
+	}
+	available := total
+	for _, count := range pages {
+		if count > available/pageSize {
 			return 0, 0, false
 		}
-		if key == "Pages free" {
-			free, hasFree = count, true
-		} else {
-			inactive, hasInactive = count, true
-		}
+		available -= count * pageSize
 	}
-	if pageSize == 0 || !hasFree || !hasInactive {
-		return 0, 0, false
-	}
-	maxPages := total / pageSize
-	if free > maxPages || inactive > maxPages-free {
-		return 0, 0, false
-	}
-	// Free plus inactive pages are an estimate of available memory, not memory pressure.
-	return total, (free + inactive) * pageSize, true
+	return total, available, true
 }
 
 func parseMacBattery(out string) (batteryInfo, bool) {

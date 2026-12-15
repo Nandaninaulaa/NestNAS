@@ -70,6 +70,15 @@ func readManifest(root, id string) (*snapManifest, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
+	// The manifest is a file on the drive, so nothing in it goes into a path unchecked. A bad
+	// entry is dropped on its own: rejecting the whole snapshot would let gcObjects delete the
+	// good copies it refers to.
+	for rel, e := range m.Files {
+		if !snapIDRe.MatchString(e.Obj) {
+			delete(m.Files, rel)
+		}
+	}
+	m.ID = id
 	return &m, nil
 }
 
@@ -188,9 +197,11 @@ func (s *Server) takeSnapshot(u config.User, name string, auto bool) (*snapManif
 		return nil
 	})
 	if need > 0 {
-		if used := s.usedBytes(u.Name, root, true); used+need > u.QuotaBytes {
+		release, fits := s.reserve(u, root, need)
+		if !fits {
 			return nil, errSnapSpace
 		}
+		defer release()
 		if free, ok := diskFree(root); ok && free < uint64(need)+uint64(config.GB/20) {
 			return nil, errors.New("The laptop's disk is too full to take a snapshot")
 		}
@@ -427,10 +438,12 @@ func (s *Server) snapshotRestore(w http.ResponseWriter, r *http.Request, u confi
 		jerr(w, 404, "nothing to restore at that path")
 		return
 	}
-	if used := s.usedBytes(u.Name, root, true); used+need > u.QuotaBytes {
+	release, fits := s.reserve(u, root, need)
+	if !fits {
 		jerr(w, 413, "Not enough space left in your NAS allowance")
 		return
 	}
+	defer release()
 	sort.Strings(todo)
 	restored, same, failed := 0, 0, 0
 	for _, rel := range todo {

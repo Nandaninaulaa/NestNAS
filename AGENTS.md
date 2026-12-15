@@ -29,12 +29,14 @@ On Windows, run the same tests natively in Git Bash: `go vet ./... && go test ./
 ## Layout
 
 ```
-main.go, restart_*.go   CLI (serve | service | version); restarting into an installed update
+main.go                 command line entry point (it stays at the root for `go install`)
 install.sh, install.ps1 one-line installers (their URLs are published; keep them at the root)
+Dockerfile, docker-compose.yml  the container image (Linux, host networking); .github/workflows/docker.yml builds, tests and publishes it
 pkg/app                 public, stdlib-only API to embed the server (used by desktop/)
 android/                Android app (WebView, QR pairing, pinned NestNAS CA); built in CI
 desktop/                native window (separate Go module, Wails) and its .deb packaging
 internal/
+  cli/                  the commands: serve, service, user reset-password, restart after an update
   server/               HTTP API and dashboard hosting (one package, files grouped by prefix):
     server.go             Server struct, routes, middleware, JSON helpers
     auth.go               sessions, setup, login, /api/me, password
@@ -50,6 +52,7 @@ internal/
     encryption*.go        at-rest encryption: content I/O, lock/unlock API, on/off conversion
     photos_*.go           smart photo search models and index, people (faces)
     search.go             the Search tab (names, text, photos, people)
+    movies*.go            Movies tab: library, subtitles, resume; converted playback with ffmpeg
     health.go             Health tab: speeds, drive, CPU, memory, battery, alerts
     network*.go           Network tab, Tailscale status
     devsetup.go           the certificate-only device-setup port
@@ -85,7 +88,7 @@ New server code goes in the file whose prefix matches its area; start a new pref
 
 ## Hard constraints
 
-- **Go 1.27** (`go.mod` says 1.27; CI and releases build with it). Keep it on a supported Go release (the newest two get security fixes): releases ship Go's own TLS and HTTP code, so an old toolchain means unpatched downloads.
+- **Go 1.27** (`go.mod` says 1.27.5; CI and releases build with that version). Keep it on a supported Go release (the newest two get security fixes): releases ship Go's own TLS and HTTP code, so an old toolchain means unpatched downloads.
 - **Stdlib only in the root module.** Zero dependencies is a feature (tiny audit surface, trivial builds). The native desktop app lives in its own module `desktop/` (Wails v2.17, WebKitGTK 4.0 on Linux) and imports the core only through the public `pkg/app` package; `internal/` stays private. Never add Wails or other dependencies to the root `go.mod`.
 - **No separate frontend build.** The dashboard UI stays vanilla JS in `internal/web/index.html`. No npm, no bundler. (npm is used only by the website in `site/` and by the browser checks in `tests/ui/`, which are test tooling and ship nothing.)
 - **Beginner-first.** Any new feature must be usable from the web UI. Error messages are plain English, not Go errors.
@@ -94,11 +97,11 @@ New server code goes in the file whose prefix matches its area; start a new pref
 ## Security invariants (do not weaken)
 
 1. **Every user-supplied path goes through `fsx.Resolve(root, rel)`**, and each user is rooted at `<storage>/users/<name>`. It defends against `..` and symlinks. Never `filepath.Join` user input directly. Single names (upload filename, rename target) must pass `fsx.ValidName`.
-2. **Passwords** only via `auth.Hash`/`auth.Verify`; compare in constant time. Login is rate-limited per IP; unknown users burn equal hash time.
+2. **Passwords** only via `auth.Hash`/`auth.Verify`; compare in constant time. Every password or passphrase check goes through `s.beginAttempt` (rate limit per IP, checks still running included); unknown users burn equal hash time. A session ends when its user's password changes. Setup is accepted only from this computer (`fromThisComputer`).
 3. **CSRF:** all non-GET requests have their `Origin` checked against `Host` in `Server.Handler`, and cookies are `HttpOnly; SameSite=Strict` (+ `Secure` over TLS). New mutating endpoints must be POST/PUT (never GET) and go through the same mux.
 4. **Authorization:** wrap handlers in `s.authed` or `s.adminOnly`. Users may only touch their own folder and their own shares. The last admin cannot be deleted.
-5. Downloads and share links use `Content-Disposition: attachment`. There is no public website hosting (it was removed: it served user files without a login).
-6. **Quota** is enforced at upload using a fresh disk scan plus a `LimitReader`; the free-disk check keeps a reserve.
+5. Downloads, WebDAV and share links use `Content-Disposition: attachment`. A share link ends when its file is deleted (`s.revokeShares`) and follows renames and moves. There is no public website hosting (it was removed: it served user files without a login).
+6. **Quota** is checked before a write (fresh disk scan plus a `LimitReader`) and again as it lands: uploads go in place through `s.commitUpload`, and copies claim their size with `s.reserve`, so writes running side by side can't pass it. `diskGuard` keeps the free-disk reserve whatever length was declared.
 7. **Never bind plain HTTP to a non-loopback address** (see Encryption below). Don't suggest port-forwarding NestNAS to the internet.
 
 ## Encryption and TLS (`internal/vault`, `internal/tlsutil`, `internal/server/encryption*.go`)
@@ -179,6 +182,15 @@ Tabs have addresses (`#files`, `#connect`, `#account`…), so reload and back/fo
 ## Storage drive safety
 
 `storageOK()` (storage_drive.go) checks `<storage>/users` exists **freshly on every request** and that `<storage>/.nestnas-id` matches `config.StorageID` (marker read cached 2s). If not, `tryRelocate` scans `placesFn()` drives for `<mount>/<StorageSub>/.nestnas-id` and updates the storage path, so a drive replugged at a different mount point resumes by itself. `authed`, WebDAV and share links return 503 when storage is missing. **Never use `MkdirAll` on a path that includes the storage root** (`userRoot` and `mkdirChain` use per-component `os.Mkdir`), or a just-unplugged drive's empty mount point would be silently recreated on the internal disk. Tests: `storage_test.go` and the "drive gone / back / wrong drive" smoke checks. Drive discovery for the setup picker is `storage_places.go`.
+
+## Movies (`movies.go`, `movies_stream.go`)
+
+- ffmpeg and ffprobe are **optional** (looked up on each use; `NESTNAS_FFMPEG=off` disables). Everything but conversion must work without them.
+- Every ffmpeg call goes through `s.ffCommand`: the input format is forced from the extension and `-protocol_whitelist` is set, so a playlist disguised as a video is never followed. Encrypted files are served to it from a loopback listener whose secret goes in the environment, never on the command line.
+- Converted video is fragmented MP4 cut into 6 s parts and kept in memory only. One ffmpeg per viewer, at most `maxStreams`, held back when it runs ahead, stopped when idle, on lock and on player close.
+- The player uses Media Source wherever the browser has it and native HLS only where it doesn't (iPhone). Safari 27's native player on a Mac/iPad user agent asked for the first part forever; iPhone playback is untested.
+- A video's length comes from its picture and sound tracks, not the container, which a late subtitle can stretch. The player waits forever for parts past the picture.
+- A part asked of a stream that was replaced answers 409; the player asks again unless it was closed.
 
 ## Features worth knowing before you touch them
 

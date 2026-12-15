@@ -28,7 +28,10 @@ const (
 	versionsDays = 90
 )
 
+// internalName reports whether n names one of NestNAS's own folders. Case is ignored, and so are
+// trailing dots and spaces, which Windows and some drive formats drop from names.
 func internalName(n string) bool {
+	n = strings.TrimRight(n, ". ")
 	return strings.EqualFold(n, trashName) || strings.EqualFold(n, versionsName) || strings.EqualFold(n, snapshotsName) || strings.EqualFold(n, searchName)
 }
 
@@ -223,10 +226,12 @@ func (s *Server) versionRestore(w http.ResponseWriter, r *http.Request, u config
 		jerr(w, 404, "that version no longer exists")
 		return
 	}
-	if used := s.usedBytes(u.Name, root, true); used+fi.Size() > u.QuotaBytes {
+	release, fits := s.reserve(u, root, fi.Size())
+	if !fits {
 		jerr(w, 413, "Not enough space left in your NAS allowance")
 		return
 	}
+	defer release()
 	if ex, err := os.Lstat(abs); err == nil && ex.IsDir() {
 		jerr(w, 409, "A folder with that name exists")
 		return

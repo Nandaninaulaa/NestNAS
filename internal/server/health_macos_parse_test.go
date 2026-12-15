@@ -1,6 +1,10 @@
 package server
 
-import "testing"
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+)
 
 func TestParseMacCPU(t *testing.T) {
 	first := "CPU usage: 0.0% user, 0.0% sys, 100.0% idle\n"
@@ -29,15 +33,18 @@ func TestParseMacMemory(t *testing.T) {
 		if size == 16384 {
 			header = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
 		}
-		total, available, ok := parseMacMemory(256*size, header+"Pages free: 15.\nPages inactive: 17.\n")
-		if !ok || total != 256*size || available != 32*size {
+		total, available, ok := parseMacMemory(256*size, header+"Pages free: 1.\nPages inactive: 2.\nAnonymous pages: 80.\nPages wired down: 24.\nPages stored in compressor: 100.\nPages occupied by compressor: 8.\n")
+		if !ok || total != 256*size || available != 144*size {
 			t.Fatalf("page size %d: total=%d available=%d ok=%v", size, total, available, ok)
 		}
 	}
 	for _, output := range []string{
 		"Pages free: 15.\n",
 		"page size of 4096 bytes\nPages free: 15.\n",
-		"page size of 4096 bytes\nPages free: 200.\nPages inactive: 100.\n",
+		"page size of 4096 bytes\nAnonymous pages: 200.\nPages wired down: 50.\nPages occupied by compressor: 7.",
+		"page size of 4096 bytes\nAnonymous pages: 18446744073709551615.\nPages wired down: 0.\nPages occupied by compressor: 0.",
+		"page size of 4096 bytes\nAnonymous pages: bad.\nPages wired down: 1.\nPages occupied by compressor: 0.",
+		"page size of 4096 bytes\nAnonymous pages: 5.\nPages wired down: 1.",
 	} {
 		if _, _, ok := parseMacMemory(256*4096, output); ok {
 			t.Fatalf("accepted incomplete or invalid memory output %q", output)
@@ -75,4 +82,47 @@ func TestAvgCPUUnavailable(t *testing.T) {
 	if got := avgCPU([]monSample{{CPU: &busy}, {}}); got != nil {
 		t.Fatalf("expected missing latest sample to be unavailable; got %v", got)
 	}
+}
+
+func TestMacCPUOnDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{moving: 1} // Skip storage I/O in the sampler.
+		m := &s.mon
+		calls := 0
+		read := func() (float64, bool) {
+			calls++
+			time.Sleep(2500 * time.Millisecond)
+			return 25, true
+		}
+		m.requestMacCPU(read)
+		synctest.Wait()
+		// A slow probe must not hold up network speed history.
+		start := time.Now()
+		s.sample()
+		if len(m.hist) != 1 || !time.Now().Equal(start) {
+			t.Fatal("sampling waited for top")
+		}
+		time.Sleep(macCPUPoll)
+		m.requestMacCPU(read)
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatalf("overlapping probes: %d", calls)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := m.macCPU.latest(time.Now()); got == nil || *got != 25 {
+			t.Fatalf("reading: %v", got)
+		}
+		time.Sleep(time.Minute)
+		if calls != 1 || m.macCPU.latest(time.Now()) != nil {
+			t.Fatal("idle probe ran or kept stale data")
+		}
+		m.requestMacCPU(func() (float64, bool) { calls++; return 0, false })
+		synctest.Wait()
+		m.requestMacCPU(read)
+		synctest.Wait()
+		if calls != 2 || m.macCPU.latest(time.Now()) != nil {
+			t.Fatal("failed reading or throttle mishandled")
+		}
+	})
 }
