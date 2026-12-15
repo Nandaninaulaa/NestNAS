@@ -39,3 +39,45 @@ func TestFolderSharesPersistAndRevokeOnAccountRemoval(t *testing.T) {
 		t.Fatalf("account removal left grants: %+v", shares)
 	}
 }
+
+func TestFolderGrantLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Setup("owner", "password123", t.TempDir(), GB); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AddUser("recipient", "password123", GB, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"photos", "photos/sub", "photos2"} {
+		if _, err = s.AddFolderShare("owner", "recipient", p, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct{ from, to string }{{"photos", "family"}, {"family", "archive/family"}} {
+		if err = s.MoveSharePaths("owner", "/"+step.from, "/"+step.to); err != nil {
+			t.Fatal(err)
+		}
+		s, err = Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.FolderShares("recipient")
+		if len(got) != 3 || got[0].Path != step.to || got[1].Path != step.to+"/sub" || got[2].Path != "photos2" {
+			t.Fatalf("after %s: %+v", step.from, got)
+		}
+	}
+	if err = s.RemoveShares("owner", func(p string) bool { return p == "/archive/family" || p == "/archive/family/sub" }); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.FolderShares("recipient"); len(got) != 1 || got[0].Path != "photos2" {
+		t.Fatalf("after deletion: %+v", got)
+	}
+}

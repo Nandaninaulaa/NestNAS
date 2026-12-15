@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end smoke test: builds nothing, expects ./nestnas binary path in $1.
 set -u
+# No brace expansion. macOS ships bash 3.2, which brace-expands the JSON in -d "{\"a\":1,\"b\":2}" when it sits
+# inside "$(...)": one request turns into one per comma, setup never happens and every later check fails.
+set +B
+# macOS wc pads its numbers ("     100"), so string comparisons against 100 fail. Strip the padding.
+wc(){ command wc "$@" | tr -d ' '; }
 # SMOKE_ENCRYPT=1 runs the whole suite with at-rest encryption turned on (plus extra encryption checks).
 BIN=${1:-./nestnas}; PORT=${PORT:-18080}; TP=$((PORT+1)); SP=$((PORT+2)); ENC=${SMOKE_ENCRYPT:-0}
 T=$(mktemp -d)
@@ -34,6 +39,7 @@ chk(){ [ "$2" = "$3" ] && ok "$1" || bad "$1" "got $2 want $3"; }
 code(){ curl -s -o /dev/null -w '%{http_code}' "$@"; }
 C="curl -s -b $J -c $J"
 
+chk "version: shows the Go version and the platform" "$("$BIN" version | grep -cE '^nestnas .+ \(go[0-9.]+.*, [a-z0-9]+/[a-z0-9]+\)$')" 1
 chk "status needs setup" "$(curl -s $B/api/status | grep -o '"setup_needed":true')" '"setup_needed":true'
 chk "setup folder picker works locally" "$(curl -s "$B/api/setup/browse?path=$T" | grep -c '"writable":true')" 1
 chk "folder picker rejects foreign Host header" "$(code -H 'Host: evil.example.com' "$B/api/setup/browse")" 421
@@ -43,6 +49,14 @@ chk "unauth list blocked" "$(code $B/api/list)" 401
 chk "setup short pw rejected" "$(code -X POST -d '{"username":"admin","password":"x","quota_gb":1}' $B/api/setup)" 400
 ENCJSON=""; [ "$ENC" = 1 ] && ENCJSON=",\"encrypt\":true,\"passphrase\":\"$PASS_PHRASE\""
 chk "setup ok" "$(curl -s -o $T/setup.json -w '%{http_code}' -c $J -X POST -d "{\"username\":\"admin\",\"password\":\"password123\",\"quota_gb\":0.001,\"storage_path\":\"$T/store\"$ENCJSON}" $B/api/setup)" 200
+SECOND_SERVER_OUTPUT=$("$BIN" serve --home "$T/home" --port "$PORT" --tls-port -1 --setup-port -1 --listen 127.0.0.1 2>&1 || true)
+chk "second server gets a friendly settings-lock message" "$(printf '%s' "$SECOND_SERVER_OUTPUT" | grep -c 'NestNAS is already running with these settings')" 1
+RESET_OUTPUT=$("$BIN" user reset-password --home "$T/home" admin </dev/null 2>&1 || true)
+chk "password reset refused while the server is running" "$(printf '%s' "$RESET_OUTPUT" | grep -c 'NestNAS is using these settings')" 1
+WRONG_HOME="$T/does-not-exist"
+RESET_OUTPUT=$("$BIN" user reset-password --home "$WRONG_HOME" admin </dev/null 2>&1 || true)
+chk "password reset refuses a missing settings folder" "$(printf '%s' "$RESET_OUTPUT" | grep -c 'No NestNAS settings were found')" 1
+chk "password reset does not create a missing settings folder" "$([ -e "$WRONG_HOME" ] && echo created || echo absent)" absent
 chk "folder picker closed after setup" "$(code "$B/api/setup/browse")" 403
 chk "setup twice blocked" "$(code -X POST -d '{}' $B/api/setup)" 409
 chk "mkdir" "$(code -b $J -X POST -d '{"path":"/docs"}' $B/api/mkdir)" 200
@@ -63,19 +77,42 @@ chk "bob cannot see admin files" "$(curl -s -b $BJ "$B/api/list?path=/docs" | gr
 chk "bob not admin" "$(code -b $BJ $B/api/users)" 403
 chk "bad login" "$(code -X POST -d '{"username":"bob","password":"nope"}' $B/api/login)" 401
 mkdir -p "$T/store/users/admin/site"; echo '<h1>hi</h1>' > "$T/store/users/admin/site/index.html"
+
+# --- a new password signs other sessions out ---
+$C -X POST -d '{"name":"eve","password":"evepass123","quota_gb":1}' $B/api/users/add >/dev/null
+E1="$T/eve1"; E2="$T/eve2"
+for f in "$E1" "$E2"; do curl -s -o /dev/null -c "$f" -X POST -d '{"username":"eve","password":"evepass123"}' $B/api/login; done
+chk "password: change" "$(code -b $E1 -X POST -d '{"old":"evepass123","new":"evepass456"}' $B/api/password)" 200
+chk "password: the session that changed it stays" "$(code -b $E1 $B/api/me)" 200
+chk "password: other sessions are signed out" "$(code -b $E2 $B/api/me)" 401
+# --- links end with their file; drive downloads never open as pages ---
+echo first > "$T/l.txt"; $C -X PUT --data-binary @$T/l.txt "$B/api/upload?path=/&name=linked.txt" >/dev/null
+LK=$($C -X POST -d '{"path":"/linked.txt","hours":1}' $B/api/share | sed 's/.*"url":"\([^"]*\)".*/\1/')
+chk "share: negative hours refused" "$(code -b $J -X POST -d '{"path":"/linked.txt","hours":-1}' $B/api/share)" 400
+$C -X POST -d '{"path":"/linked.txt"}' $B/api/delete >/dev/null
+$C -X PUT --data-binary @$T/l.txt "$B/api/upload?path=/&name=linked.txt" >/dev/null
+chk "share: an old link does not serve a new file" "$(code $B$LK)" 404
+echo '<script>1</script>' > "$T/p.html"; $C -X PUT --data-binary @$T/p.html "$B/api/upload?path=/&name=page.html" >/dev/null
+chk "dav: files download instead of opening as a page" "$(curl -s -D - -o /dev/null -u admin:password123 $B/dav/page.html | grep -ciE '^content-disposition: attachment|^content-security-policy: sandbox')" 2
+$C -X POST -d '{"path":"/page.html"}' $B/api/delete >/dev/null; $C -X POST -d '{"path":"/linked.txt"}' $B/api/delete >/dev/null
+$C -X POST -d '{}' $B/api/trash/empty >/dev/null
+$C -X POST -d '{"name":"eve","delete_data":true}' $B/api/users/delete >/dev/null
 chk "system info" "$(code -b $J $B/api/system)" 200
 chk "last admin protected" "$(code -b $J -X POST -d '{"name":"admin"}' $B/api/users/delete)" 400
 # --- private folder grants ---
+chk "dav: personal collection without grants" "$(code -u bob:bobpass123 -X MKCOL "$B/dav/Shared%20with%20me")" 201
+chk "dav: remove personal collection" "$(code -u bob:bobpass123 -X DELETE "$B/dav/Shared%20with%20me")" 204
 GRANT=$(curl -s -b "$J" -X POST -d '{"recipient":"bob","path":"/docs"}' "$B/api/folder-shares" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SF="$B/api/shared-files?id=$GRANT"
-DAV_SHARE="$B/dav/Shared%20with%20me/$GRANT"
+DAV_SHARE="$B/dav/Shared%20with%20me/docs%20%28admin%29"
 chk "folder share: login required" "$(code "$SF&action=list")" 401
 chk "folder share: appears in recipient Files" "$(curl -s -b "$BJ" "$B/api/folder-shares" | grep -c "$GRANT")" 1
 chk "folder share: appears in WebDAV" "$(curl -s -u bob:bobpass123 -X PROPFIND -H 'Depth: 1' "$B/dav/" | grep -c 'Shared%20with%20me')" 1
 chk "folder share: web download" "$(curl -s -b "$BJ" "$SF&action=download&path=f.txt")" hello
 chk "folder share: WebDAV download" "$(curl -s -u bob:bobpass123 "$DAV_SHARE/f.txt")" hello
 chk "folder share: rejects paths outside share" "$(code -b "$BJ" "$SF&action=list&path=..")" 400
+chk "share: read-only cannot create" "$(code -b "$BJ" -X POST "$SF&action=mkdir&path=test")" 403
 chk "folder share: read-only UI" "$(code -b "$BJ" -X PUT --data-binary "@$T/f.txt" "$SF&action=upload&name=write.txt")" 403
 chk "folder share: read-only WebDAV" "$(code -u bob:bobpass123 -X PUT --data-binary "@$T/f.txt" "$DAV_SHARE/write.txt")" 403
 chk "folder share: revoke" "$(code -b "$J" -X POST -d '{"id":"'"$GRANT"'"}' "$B/api/folder-shares/revoke")" 200
@@ -84,15 +121,55 @@ chk "folder share: owner's file survives revoke" "$(curl -s -b "$J" "$B/api/down
 GRANT=$(curl -s -b "$J" -X POST -d '{"recipient":"bob","path":"/docs","write":true}' "$B/api/folder-shares" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SF="$B/api/shared-files?id=$GRANT"
-DAV_SHARE="$B/dav/Shared%20with%20me/$GRANT"
+DAV_SHARE="$B/dav/Shared%20with%20me/docs%20%28admin%29"
 chk "folder share: owner's quota applies" "$(code -b "$BJ" -X PUT --data-binary "@$T/big" "$SF&action=upload&name=big.bin")" 413
 chk "folder share: write from Files" "$(code -b "$BJ" -X PUT --data-binary "@$T/f.txt" "$SF&action=upload&name=web.txt")" 200
 chk "folder share: write from WebDAV" "$(code -u bob:bobpass123 -X PUT --data-binary "@$T/f.txt" "$DAV_SHARE/dav.txt")" 201
 chk "folder share: outside-share WebDAV destination refused" "$(code -u bob:bobpass123 -X MOVE -H "Destination: $B/dav/dav.txt" "$DAV_SHARE/dav.txt")" 403
 chk "folder share: WebDAV keeps the root in place" "$(code -u bob:bobpass123 -X DELETE "$DAV_SHARE/")" 403
 chk "folder share: new content belongs to owner" "$(curl -s -b "$J" "$B/api/download?path=/docs/dav.txt")" hello
+chk "share: dot alias cannot delete the root" "$(code -u bob:bobpass123 -X DELETE "$DAV_SHARE/...")" 403
+chk "share: Files cannot delete root" "$(code -b "$BJ" -X POST "$SF&action=delete")" 403
+chk "share: create" "$(code -b "$BJ" -X POST "$SF&action=mkdir&path=test")" 200
+chk "share: rename" "$(code -b "$BJ" -X POST "$SF&action=rename&path=test&name=renamed")" 200
+chk "share: delete" "$(code -b "$BJ" -X POST "$SF&action=delete&path=renamed")" 200
 chk "folder share: recipient removes access" "$(code -b "$BJ" -X POST -d '{"id":"'"$GRANT"'"}' "$B/api/folder-shares/revoke")" 200
 chk "folder share: revoked WebDAV access refused" "$(code -u bob:bobpass123 "$DAV_SHARE/f.txt")" 404
+# Reusing a path must not transfer access to the replacement folder.
+for transport in web dav; do
+  for op in rename move delete; do
+    parent="/grant-$transport-$op"
+    $C -d "{\"path\":\"$parent\"}" "$B/api/mkdir" >/dev/null
+    $C -d "{\"path\":\"$parent/photos\"}" "$B/api/mkdir" >/dev/null
+    $C -X PUT --data-binary @"$T/f.txt" "$B/api/upload?path=$parent/photos&name=original" >/dev/null
+    grant=$($C -d "{\"recipient\":\"bob\",\"path\":\"$parent/photos\"}" "$B/api/folder-shares" |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+    shared="$B/api/shared-files?id=$grant"
+    src="$parent"; dst="$parent-new"
+    if [ "$op" = move ]; then dst="/docs$parent"; fi
+    if [ "$op" = rename ]; then src="$parent/photos"; dst="$parent/new"; fi
+    case "$transport-$op" in
+      web-rename) $C -d "{\"path\":\"$src\",\"name\":\"new\"}" "$B/api/rename" >/dev/null ;;
+      web-move) $C -d "{\"paths\":[\"$src\"],\"to\":\"/docs\"}" "$B/api/move" >/dev/null ;;
+      web-delete) $C -d "{\"path\":\"$src\"}" "$B/api/delete" >/dev/null ;;
+      dav-delete) chk "share: DAV delete" "$(code -u admin:password123 -X DELETE "$B/dav$src")" 204 ;;
+      *) chk "share: DAV $op" "$(code -u admin:password123 -X MOVE -H "Destination: $B/dav$dst" "$B/dav$src")" 201 ;;
+    esac
+    $C -d "{\"path\":\"$src\"}" "$B/api/mkdir" >/dev/null
+    if [ "$src" = "$parent" ]; then $C -d "{\"path\":\"$src/photos\"}" "$B/api/mkdir" >/dev/null; fi
+    chk "share: replacement private file" "$(code -b "$J" -X PUT --data-binary @"$T/f.txt" "$B/api/upload?path=$parent/photos&name=private")" 200
+    chk "share: $transport $op protects replacement" "$(code -b "$BJ" "$shared&action=download&path=private")" 404
+    if [ "$op" = delete ]; then
+      chk "share: $transport delete revoked" "$(code -b "$BJ" "$shared&action=list")" 404
+    else
+      chk "share: $transport $op follows folder" "$(curl -s -b "$BJ" "$shared&action=download&path=original")" hello
+      $C -d "{\"id\":\"$grant\"}" "$B/api/folder-shares/revoke" >/dev/null
+    fi
+    $C -d "{\"path\":\"$parent\"}" "$B/api/delete" >/dev/null
+    if [ "$op" = move ]; then $C -d "{\"path\":\"$dst\"}" "$B/api/delete" >/dev/null; fi
+  done
+done
+$C -X POST -d "{}" "$B/api/trash/empty" >/dev/null
 
 # --- trash & zip ---
 echo "zipme" > "$T/z.txt"
@@ -204,6 +281,51 @@ chk "view: range returns exactly the bytes asked for" "$(curl -s -b $J -H 'Range
 chk "view: range content matches the original" "$(curl -s -b $J -H 'Range: bytes=10-19' "$B/api/view?path=/clip.mp4" | cmp -s - <(tail -c +11 $T/clip.mp4 | head -c 10) && echo same || echo different)" same
 chk "view: traversal stays in the jail" "$(code -b $J "$B/api/view?path=/../../../../etc/hostname.txt")" 404
 chk "view: another user cannot see my file" "$(code -b $BJ "$B/api/view?path=/pic.png")" 404
+# --- movies: library, subtitles, position, and converted playback when ffmpeg is installed ---
+$C -X POST -d '{"path":"/Movies"}' $B/api/mkdir >/dev/null
+printf '1\n00:00:01,000 --> 00:00:02,000\nsmoke subtitle\n' > "$T/sm.srt"
+HAVEFF=""; command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 && HAVEFF=1
+if [ -n "$HAVEFF" ]; then
+  ffmpeg -y -v error -f lavfi -i color=size=160x90:rate=8 -f lavfi -i anullsrc=r=22050:cl=mono -t 14 -c:v mpeg4 -b:v 20k -c:a mp2 -b:a 16k "$T/sm.mkv"
+else
+  head -c 4000 /dev/urandom > "$T/sm.mkv"
+fi
+$C -X PUT --data-binary @$T/sm.mkv "$B/api/upload?path=/Movies&name=Smoke.Film.2001.mkv" >/dev/null
+$C -X PUT --data-binary @$T/sm.srt "$B/api/upload?path=/Movies&name=Smoke.Film.2001.en.srt" >/dev/null
+MV="path=/Movies/Smoke.Film.2001.mkv"
+chk "movies: unauthenticated -> 401" "$(code "$B/api/movies")" 401
+chk "movies: the video is listed with title and year" "$($C "$B/api/movies" | grep -c '"title":"Smoke Film","year":2001')" 1
+chk "movies: subtitle file served as WebVTT" "$($C "$B/api/movies/subs?$MV&id=f:Smoke.Film.2001.en.srt" | grep -c '00:00:01.000 --> 00:00:02.000')" 1
+chk "movies: subtitle id can't reach other files" "$(code -b $J "$B/api/movies/subs?$MV&id=f:../notes.txt")" 404
+chk "movies: traversal stays in the jail" "$(code -b $J "$B/api/movies/info?path=/../../../../etc/hostname.mkv")" 404
+chk "movies: not a video -> 404" "$(code -b $J "$B/api/movies/info?path=/notes.txt")" 404
+chk "movies: another user cannot see my video" "$(code -b $BJ "$B/api/movies/info?$MV")" 404
+chk "movies: position saved" "$(code -b $J -X POST -d '{"path":"/Movies/Smoke.Film.2001.mkv","position":45,"duration":600}' $B/api/movies/position)" 200
+chk "movies: position listed" "$($C "$B/api/movies" | grep -c '"position":45,"duration":600')" 1
+chk "movies: position from another origin refused" "$(code -b $J -H 'Origin: https://evil.example.com' -X POST -d '{}' $B/api/movies/position)" 403
+# TV episodes: grouped by show, with a next episode and a watched mark
+$C -X PUT --data-binary @$T/sm.srt "$B/api/upload?path=/Movies&name=Smoke.Show.S01E01.mkv" >/dev/null
+$C -X PUT --data-binary @$T/sm.srt "$B/api/upload?path=/Movies&name=Smoke.Show.S01E02.mkv" >/dev/null
+chk "movies: episodes carry their show and number" "$($C "$B/api/movies" | grep -c '"show":"Smoke Show","season":1,"episode":2')" 1
+chk "movies: the next episode is offered" "$($C "$B/api/movies/info?path=/Movies/Smoke.Show.S01E01.mkv" | grep -c '"next":{"path":"/Movies/Smoke.Show.S01E02.mkv"')" 1
+chk "movies: marked as watched" "$(code -b $J -X POST -d '{"path":"/Movies/Smoke.Show.S01E01.mkv","watched":true}' $B/api/movies/watched)" 200
+chk "movies: watched is listed" "$($C "$B/api/movies" | grep -c '"watched":true')" 1
+chk "movies: watched needs sign-in" "$(code -X POST -d '{}' $B/api/movies/watched)" 401
+chk "movies: watched refuses a path outside the folder" "$(code -b $J -X POST -d '{"path":"/../../x.mkv","watched":true}' $B/api/movies/watched)" 400
+if [ -n "$HAVEFF" ]; then
+  MQ="$MV&h=0&a=0&s=&v=smoke"
+  chk "movies: playlist covers the whole video" "$($C "$B/api/movies/hls?$MQ" | grep -c '^segment?')" 3
+  chk "movies: converted header" "$($C "$B/api/movies/segment?$MQ&n=init" | head -c 12 | tail -c 8 | head -c 4)" ftyp
+  chk "movies: converted part" "$($C "$B/api/movies/segment?$MQ&n=1" | head -c 8 | tail -c 4)" moof
+  chk "movies: seeking restarts at the right part" "$($C "$B/api/movies/segment?$MQ&n=0" | head -c 8 | tail -c 4)" moof
+  chk "movies: part past the end -> 404" "$(code -b $J "$B/api/movies/segment?$MQ&n=3")" 404
+  chk "movies: unauthenticated part -> 401" "$(code "$B/api/movies/segment?$MQ&n=0")" 401
+  chk "movies: poster made from the video" "$($C "$B/api/movies/poster?$MV" | head -c2 | od -An -tx1 | tr -d ' \n')" ffd8
+  chk "movies: player closed" "$(code -b $J -X POST -d '{"v":"smoke"}' $B/api/movies/stop)" 200
+else
+  echo "SKIP movies: converted playback (ffmpeg is not installed)"
+fi
+$C -X POST -d '{"path":"/Movies"}' $B/api/delete >/dev/null; $C -X POST -d '{}' $B/api/trash/empty >/dev/null # leave the quota as it was
 chk "thumb: unauthenticated -> 401" "$(code "$B/api/thumb?path=/pic.png")" 401
 chk "thumb: png -> jpeg" "$(hdr "$B/api/thumb?path=/pic.png&w=100" | grep -ci '^content-type: image/jpeg')" 1
 chk "thumb: valid JPEG bytes" "$(curl -s -b $J "$B/api/thumb?path=/pic.png&w=100" | head -c2 | od -An -tx1 | tr -d ' \n')" ffd8
@@ -455,6 +577,15 @@ chk "versions: the hidden folder is unreachable" "$(code -b $J "$B/api/list?path
 chk "versions: even with different letter case" "$(code -b $J "$B/api/list?path=/.VERSIONS")" 400
 chk "versions: snapshots folder is unreachable" "$(code -b $J "$B/api/download?path=/.snapshots/m")" 400
 
+# NestNAS trusts what is in its own folders, so no user action may create one
+$C -X POST -d '{"path":"/planted"}' $B/api/mkdir >/dev/null
+chk "reserved: rename to a hidden folder's name is refused" "$(code -b $J -X POST -d '{"path":"/planted","name":".search"}' $B/api/rename)" 400
+chk "reserved: upload with a hidden folder's name is refused" "$(code -b $J -X PUT --data-binary x "$B/api/upload?path=/&name=.search")" 400
+$C -X POST -d '{"path":"/planted/.search"}' $B/api/mkdir >/dev/null
+chk "reserved: moving one to the top is refused" "$($C -X POST -d '{"paths":["/planted/.search"],"to":"/"}' $B/api/move | grep -c '"moved":0')" 1
+chk "reserved: it was not created" "$([ -e "$UD/.search" ] && echo present || echo absent)" absent
+$C -X POST -d '{"path":"/planted"}' $B/api/delete >/dev/null
+
 put snapfile.txt "snap-original"
 S1=$($C -X POST -d '{"name":"before change"}' $B/api/snapshots/create | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
 chk "snapshots: created" "$([ -n "$S1" ] && echo yes)" yes
@@ -499,7 +630,7 @@ chk "multi-select: cross-site form refused" "$(code -b $J -X POST -H 'Origin: ht
 
 # --- smart photo search (needs the model: SMOKE_SMART=<folder with tinyclip-8m files> SMOKE_PHOTOS=<folder of cat/dog/pizza/mountain/car jpgs>) ---
 if [ -n "${SMOKE_SMART:-}" ] && [ -d "${SMOKE_PHOTOS:-/nonexistent}" ]; then
-  mkdir -p "$T/home/models/tinyclip-8m" && cp "$SMOKE_SMART"/{config.json,tokenizer.json,model.safetensors} "$T/home/models/tinyclip-8m/"
+  mkdir -p "$T/home/models/tinyclip-8m" && for f in config.json tokenizer.json model.safetensors; do cp "$SMOKE_SMART/$f" "$T/home/models/tinyclip-8m/"; done
   for f in cat dog pizza mountain car; do $C -X PUT --data-binary @"$SMOKE_PHOTOS/$f.jpg" "$B/api/upload?path=/&name=$f.jpg" >/dev/null; done
   printf 'The quarterly budget report is due on Friday.' > "$T/note.txt"; $C -X PUT --data-binary @$T/note.txt "$B/api/upload?path=/&name=note.txt" >/dev/null
   chk "smart: off by default" "$($C $B/api/smart | grep -c '"enabled":false')" 1
@@ -660,6 +791,10 @@ if [ "$ENC" = 0 ]; then
   chk "toggle: file is plain on disk to start with" "$(grep -c convert-marker-AAA "$T/store/users/admin/cv.txt")" 1
   chk "toggle: short passphrase refused" "$(code -b $J -X POST -d '{"mode":"encrypt","passphrase":"short"}' $B/api/vault/convert)" 400
   chk "toggle: login password refused as passphrase" "$(code -b $J -X POST -d '{"mode":"encrypt","passphrase":"password123"}' $B/api/vault/convert)" 400
+  # a trashed folder holding a file that shares its name with the trash's own record
+  $C -X POST -d '{"path":"/proj"}' $B/api/mkdir >/dev/null
+  echo "user-meta-DDD" > "$T/meta.txt"; $C -X PUT --data-binary @$T/meta.txt "$B/api/upload?path=/proj&name=meta.json" >/dev/null
+  $C -X POST -d '{"path":"/proj"}' $B/api/delete >/dev/null
   R=$($C -X POST -d "{\"mode\":\"encrypt\",\"passphrase\":\"$PASS_PHRASE\"}" $B/api/vault/convert)
   chk "toggle: turning encryption on returns a recovery key" "$(echo "$R" | grep -c '"recovery_key":"')" 1
   waitconv
@@ -674,6 +809,7 @@ if [ "$ENC" = 0 ]; then
   chk "toggle: turning encryption off" "$(code -b $J -X POST -d "{\"mode\":\"decrypt\",\"passphrase\":\"$PASS_PHRASE\"}" $B/api/vault/convert)" 200
   waitconv
   chk "toggle: files are plain on disk again" "$(grep -c convert-marker-AAA "$T/store/users/admin/cv.txt")$(grep -c new-after-on-BBB "$T/store/users/admin/cv2.txt")" 11
+  chk "toggle: a trashed meta.json of the user's was decrypted too" "$(grep -rl user-meta-DDD "$T/store/users/admin/.trash" | wc -l)" 1
   chk "toggle: key file removed" "$([ -e "$T/store/.nestnas-vault" ] && echo present || echo gone)" gone
   chk "toggle: status says not encrypted" "$(curl -s $B/api/status | grep -c '"encrypted":true')" 0
   chk "toggle: app still opens the file" "$($C "$B/api/download?path=/cv.txt")" convert-marker-AAA

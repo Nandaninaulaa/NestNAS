@@ -57,7 +57,7 @@ func (f *fakeDuck) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("OK\n" + f.ip + "\n" + f.ip6 + "\nUPDATED"))
 }
 
-func call(s *Server, h func(http.ResponseWriter, *http.Request, config.User), method, body string) (int, map[string]interface{}) {
+func call(h func(http.ResponseWriter, *http.Request, config.User), method, body string) (int, map[string]interface{}) {
 	r := httptest.NewRequest(method, "/api/trusted", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	h(w, r, config.User{Name: "admin", Admin: true})
@@ -90,16 +90,16 @@ func TestTrustedAddress(t *testing.T) {
 	s.TLSPort = 8443
 	s.trust.started, s.trust.wake = true, make(chan struct{}, 1) // no background loop: tick by hand
 
-	if c, out := call(s, s.trustedAPI, "POST", `{"name":"myhome","token":"wrong-token"}`); c != 400 || !strings.Contains(out["error"].(string), "token") {
+	if c, out := call(s.trustedAPI, "POST", `{"name":"myhome","token":"wrong-token"}`); c != 400 || !strings.Contains(out["error"].(string), "token") {
 		t.Fatalf("a wrong token must be refused: %d %v", c, out)
 	}
-	if c, _ := call(s, s.trustedAPI, "POST", `{"name":"someone-else.duckdns.org","token":"tok-1234-5678"}`); c != 400 {
+	if c, _ := call(s.trustedAPI, "POST", `{"name":"someone-else.duckdns.org","token":"tok-1234-5678"}`); c != 400 {
 		t.Fatal("a name outside the account must be refused")
 	}
-	if c, _ := call(s, s.trustedAPI, "POST", `{"name":"home.example.com","token":"tok-1234-5678"}`); c != 400 {
+	if c, _ := call(s.trustedAPI, "POST", `{"name":"home.example.com","token":"tok-1234-5678"}`); c != 400 {
 		t.Fatal("a name that is not a DuckDNS name must be refused")
 	}
-	if c, out := call(s, s.trustedAPI, "POST", `{"name":"MyHome.duckdns.org.","token":"tok-1234-5678"}`); c != 200 || out["name"] != "myhome.duckdns.org" {
+	if c, out := call(s.trustedAPI, "POST", `{"name":"MyHome.duckdns.org.","token":"tok-1234-5678"}`); c != 200 || out["name"] != "myhome.duckdns.org" {
 		t.Fatalf("turning on failed: %d %v", c, out)
 	}
 	if fi, err := os.Stat(filepath.Join(s.home, "trusted", "settings.json")); err != nil || (fi.Mode().Perm()&0o077 != 0 && os.PathSeparator == '/') {
@@ -107,7 +107,7 @@ func TestTrustedAddress(t *testing.T) {
 	}
 
 	s.trustedTick()
-	_, st := call(s, s.trustedAPI, "GET", "")
+	_, st := call(s.trustedAPI, "GET", "")
 	if st["on"] != true || st["url"] != "https://myhome.duckdns.org:8443" || st["message"] != "" {
 		t.Fatalf("status after setup: %v", st)
 	}
@@ -133,6 +133,7 @@ func TestTrustedAddress(t *testing.T) {
 	if s2.trustedURL() != "https://myhome.duckdns.org:8443" {
 		t.Error("the certificate was not loaded after a restart")
 	}
+	stopTrustedLoop(s2) // it reads lanIPFn, which this test changes next
 
 	// A new address updates the record, without a new certificate.
 	issued := string(ca.Issued())
@@ -142,7 +143,7 @@ func TestTrustedAddress(t *testing.T) {
 		t.Errorf("after the address changed: ip %q, TXT set %d times", ip, duck.txtSets)
 	}
 
-	if c, st := call(s, s.trustedOff, "POST", ""); c != 200 || st["on"] != false || st["name"] != "" {
+	if c, st := call(s.trustedOff, "POST", ""); c != 200 || st["on"] != false || st["name"] != "" {
 		t.Fatalf("turning off: %d %v", c, st)
 	}
 	if _, err := os.Stat(filepath.Join(s.home, "trusted", "settings.json")); !os.IsNotExist(err) {
@@ -150,5 +151,20 @@ func TestTrustedAddress(t *testing.T) {
 	}
 	if s.TrustedCertificate(&tls.ClientHelloInfo{ServerName: "myhome.duckdns.org"}) != nil {
 		t.Error("turned off: the certificate must not be used")
+	}
+}
+
+// stopTrustedLoop makes the background loop EnableTrusted started do nothing from now on,
+// and waits out a tick already running, so the test can change the hooks the loop reads.
+func stopTrustedLoop(s *Server) {
+	for {
+		s.trust.mu.Lock()
+		s.trust.set.Name = ""
+		busy := s.trust.busy
+		s.trust.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

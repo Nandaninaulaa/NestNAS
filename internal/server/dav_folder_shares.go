@@ -32,9 +32,36 @@ func davVirtualProps(w io.Writer, rel, label string) {
 		xmlText(hrefFor(rel, true)), xmlText(label))
 }
 
+// Allocate the same readable aliases for listing and lookup, in grant order.
+func incomingAliases(shares []config.FolderShare, user string) map[string]string {
+	aliases := make(map[string]string)
+	used := make(map[string]bool)
+	for _, sh := range shares {
+		if sh.Recipient != user {
+			continue
+		}
+		base := path.Base(sh.Path) + " (" + sh.Owner + ")"
+		name := base
+		for i := 2; used[strings.ToLower(name)]; i++ {
+			name = fmt.Sprintf("%s (%d)", base, i)
+		}
+		used[strings.ToLower(name)] = true
+		aliases[name] = sh.ID
+	}
+	return aliases
+}
+
 func (s *Server) davFolderShares(w http.ResponseWriter, r *http.Request, user config.User, root, raw string, handler davHandler) bool {
 	rel := path.Clean(raw)
+	aliases := incomingAliases(s.st.FolderShares(user.Name), user.Name)
+	if len(aliases) == 0 {
+		return false
+	}
 	collection := sharedDAVCollection(root)
+	// Creating a physical folder takes precedence. The virtual collection picks a free suffix.
+	if rel == collection && r.Method == "MKCOL" {
+		return false
+	}
 	if collection == "" {
 		return false
 	}
@@ -64,10 +91,8 @@ func (s *Server) davFolderShares(w http.ResponseWriter, r *http.Request, user co
 			fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
 			davVirtualProps(w, collection, path.Base(collection))
 			if r.Header.Get("Depth") != "0" {
-				for _, share := range s.st.FolderShares(user.Name) {
-					if share.Recipient == user.Name {
-						davVirtualProps(w, collection+"/"+share.ID, path.Base(share.Path)+" ("+share.Owner+")")
-					}
+				for name := range aliases {
+					davVirtualProps(w, collection+"/"+name, name)
 				}
 			}
 			fmt.Fprint(w, `</D:multistatus>`)
@@ -79,8 +104,8 @@ func (s *Server) davFolderShares(w http.ResponseWriter, r *http.Request, user co
 		return true
 	}
 
-	id, subpath, _ := strings.Cut(strings.TrimPrefix(rel, collection+"/"), "/")
-	share, owner, ownerRoot, ok := s.incomingFolderShare(user.Name, id)
+	name, subpath, _ := strings.Cut(strings.TrimPrefix(rel, collection+"/"), "/")
+	share, owner, ownerRoot, ok := s.incomingFolderShare(user.Name, aliases[name])
 	if !ok {
 		http.NotFound(w, r)
 		return true
@@ -90,7 +115,7 @@ func (s *Server) davFolderShares(w http.ResponseWriter, r *http.Request, user co
 		http.Error(w, "Invalid shared folder path", http.StatusForbidden)
 		return true
 	}
-	alias := collection + "/" + id
+	alias := collection + "/" + name
 	ownerPath := "/" + share.Path
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:

@@ -21,6 +21,7 @@ const (
 
 type session struct {
 	user    string
+	salt    string // of the password it was opened with: a new password ends the session
 	expires time.Time
 }
 
@@ -38,9 +39,14 @@ type Server struct {
 	Version string
 	Port    int
 
+	shareMu      sync.RWMutex // keep grant resolution and filesystem changes in sync
 	mu           sync.Mutex
 	sessions     map[string]session
 	fails        map[string][]time.Time // ip -> recent failed logins
+	checking     map[string]int         // ip -> password checks running now
+	checked      *sync.Cond             // one of them finished
+	quotas       sync.Map               // user -> *userQuota
+	temps        sync.Map               // names of uploads still being written
 	usage        map[string]usageEntry
 	davKey       []byte
 	davCache     map[string]davEntry
@@ -67,14 +73,21 @@ type Server struct {
 	okAt         time.Time  // when it was verified
 	relocAt      time.Time  // last time we scanned for the drive at a new location
 
+	probes  probeCache // movies: what ffprobe said about each video
+	watch   watchStore // movies: where each user stopped
+	source  ffSource   // movies: how ffmpeg reads encrypted videos
+	streams streams    // movies: running conversions
+
 	Mux *http.ServeMux
 }
 
 func New(st *config.Store, version string, port int) *Server {
 	s := &Server{st: st, Version: version, Port: port,
-		sessions: map[string]session{}, fails: map[string][]time.Time{}, usage: map[string]usageEntry{},
+		sessions: map[string]session{}, fails: map[string][]time.Time{},
+		checking: map[string]int{}, usage: map[string]usageEntry{},
 		davKey: newDavKey(), davCache: map[string]davEntry{}, vault: vault.New(),
 		thumbs: newThumbCache(48 << 20), thumbSem: make(chan struct{}, 3)}
+	s.checked = sync.NewCond(&s.mu)
 	m := http.NewServeMux()
 	s.Mux = m
 	go s.snapshotLoop()
@@ -97,14 +110,23 @@ func New(st *config.Store, version string, port int) *Server {
 	m.HandleFunc("/api/me", s.authed(s.me))
 	m.HandleFunc("/api/password", s.authed(s.changePassword))
 	m.HandleFunc("/api/list", s.authed(s.list))
-	m.HandleFunc("/api/folder-shares", s.authed(s.folderShares))
-	m.HandleFunc("/api/folder-shares/revoke", s.authed(s.revokeFolderShare))
+	m.HandleFunc("/api/folder-shares", s.authed(s.shareMutation(s.folderShares)))
+	m.HandleFunc("/api/folder-shares/revoke", s.authed(s.shareMutation(s.revokeFolderShare)))
 	m.HandleFunc("/api/shared-files", s.authed(s.sharedFiles))
 	m.HandleFunc("/api/download", s.authed(s.download))
 	m.HandleFunc("/api/upload", s.authed(s.upload))
 	m.HandleFunc("/api/view", s.authed(s.view))
 	m.HandleFunc("/api/thumb", s.authed(s.thumb))
 	m.HandleFunc("/api/backup/check", s.authed(s.backupCheck))
+	m.HandleFunc("/api/movies", s.authed(s.moviesList))
+	m.HandleFunc("/api/movies/info", s.authed(s.movieInfoAPI))
+	m.HandleFunc("/api/movies/poster", s.authed(s.moviePoster))
+	m.HandleFunc("/api/movies/subs", s.authed(s.movieSubs))
+	m.HandleFunc("/api/movies/position", s.authed(s.moviePosition))
+	m.HandleFunc("/api/movies/watched", s.authed(s.movieWatched))
+	m.HandleFunc("/api/movies/hls", s.authed(s.movieHLS))
+	m.HandleFunc("/api/movies/segment", s.authed(s.movieSegment))
+	m.HandleFunc("/api/movies/stop", s.authed(s.movieStop))
 	m.HandleFunc("/api/zip", s.authed(s.zipFolder))
 	m.HandleFunc("/api/zipmany", s.authed(s.zipMany))
 	m.HandleFunc("/api/search", s.authed(s.searchAPI))
@@ -134,9 +156,9 @@ func New(st *config.Store, version string, port int) *Server {
 	m.HandleFunc("/api/trash/delete", s.authed(s.trashDelete))
 	m.HandleFunc("/api/trash/empty", s.authed(s.trashEmpty))
 	m.HandleFunc("/api/mkdir", s.authed(s.mkdir))
-	m.HandleFunc("/api/delete", s.authed(s.remove))
-	m.HandleFunc("/api/rename", s.authed(s.rename))
-	m.HandleFunc("/api/move", s.authed(s.moveItems))
+	m.HandleFunc("/api/delete", s.authed(s.shareMutation(s.remove)))
+	m.HandleFunc("/api/rename", s.authed(s.shareMutation(s.rename)))
+	m.HandleFunc("/api/move", s.authed(s.shareMutation(s.moveItems)))
 	m.HandleFunc("/api/storage", s.adminOnly(s.storageInfo))
 	m.HandleFunc("/api/storage/browse", s.adminOnly(s.storageBrowse))
 	m.HandleFunc("/api/storage/mkdir", s.adminOnly(s.storageMkdir))
@@ -182,7 +204,9 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
+		// same-origin, not no-referrer: with no-referrer browsers send "Origin: null" on a form POST
+		// (the multi-file zip download), which the check below refuses. Nothing is sent to other sites.
+		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Frame-Options", "DENY")
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000")

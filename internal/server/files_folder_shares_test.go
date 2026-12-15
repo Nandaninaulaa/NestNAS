@@ -24,6 +24,7 @@ func TestShareTarget(t *testing.T) {
 		{"../private", ""},
 		{"nested/../pic.jpg", ""},
 		{".trash", ""},
+		{"...", ""}, {"nested/... ", ""}, {"nested/.search", ""}, {"folder\\file", ""},
 		{"nested/.upload-test.part", ""},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
@@ -47,5 +48,26 @@ func TestShareTargetRejectsLinks(t *testing.T) {
 	}
 	if _, ok := shareTarget(root, config.FolderShare{Path: "photos"}, "link/file"); ok {
 		t.Fatal("accepted a symlink into the owner's unshared folder")
+	}
+}
+
+func TestIncomingAliases(t *testing.T) {
+	aliases := incomingAliases([]config.FolderShare{
+		{ID: "one", Owner: "alice", Recipient: "bob", Path: "family/photos"},
+		{ID: "two", Owner: "alice", Recipient: "bob", Path: "trip/photos"},
+		{ID: "three", Owner: "bob", Recipient: "alice", Path: "private"},
+	}, "bob")
+	if len(aliases) != 2 || aliases["photos (alice)"] != "one" || aliases["photos (alice) (2)"] != "two" {
+		t.Fatalf("unexpected aliases: %v", aliases)
+	}
+}
+
+func TestPersonalCollectionWins(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "Shared with me"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := sharedDAVCollection(root); got != "/Shared with me (2)" {
+		t.Fatal(got)
 	}
 }

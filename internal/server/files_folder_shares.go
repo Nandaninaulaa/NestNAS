@@ -1,8 +1,12 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -13,6 +17,34 @@ import (
 	"github.com/Saransh-Jainbu/nestnas/internal/fsx"
 )
 
+type sharedKey struct{}
+
+func sharedRequest(r *http.Request) bool {
+	return r.Context().Value(sharedKey{}) != nil || r.Context().Value(davShareContextKey{}) != nil
+}
+
+func quotaMessage(r *http.Request) string {
+	if sharedRequest(r) {
+		return "Not enough space left in the folder owner's NAS allowance"
+	}
+	return "Not enough space left in your NAS allowance"
+}
+
+func (s *Server) shareMutation(h userHandler) userHandler {
+	return func(w http.ResponseWriter, r *http.Request, u config.User) {
+		s.shareMu.Lock()
+		defer s.shareMu.Unlock()
+		h(w, r, u)
+	}
+}
+
+// Reject names that Windows normalizes, even on a non-Windows server.
+func validSharedName(part string) bool {
+	return fsx.ValidName(part) && filepath.IsLocal(part) && !internalName(part) &&
+		strings.TrimRight(part, ". ") == part && !strings.Contains(part, ":") &&
+		!(strings.HasPrefix(part, ".") && strings.HasSuffix(part, ".part"))
+}
+
 // sharePath rejects ambiguous paths and symlinks, including links that would
 // resolve inside the owner's files but outside the folder named by the grant.
 func sharePath(root, rel string) (string, error) {
@@ -21,8 +53,7 @@ func sharePath(root, rel string) (string, error) {
 		if rel == "" {
 			break
 		}
-		if !fsx.ValidName(part) || !filepath.IsLocal(part) || internalName(part) ||
-			strings.HasPrefix(part, ".") && strings.HasSuffix(part, ".part") {
+		if !validSharedName(part) {
 			return "", fsx.ErrEscape
 		}
 	}
@@ -45,7 +76,13 @@ func sharePath(root, rel string) (string, error) {
 func (s *Server) folderShares(w http.ResponseWriter, r *http.Request, u config.User) {
 	switch r.Method {
 	case http.MethodGet:
-		jsonOut(w, 200, map[string]any{"shares": s.st.FolderShares(u.Name)})
+		users := []string{}
+		for _, other := range s.st.Users() {
+			if other.Name != u.Name {
+				users = append(users, other.Name)
+			}
+		}
+		jsonOut(w, 200, map[string]any{"shares": s.st.FolderShares(u.Name), "users": users})
 	case http.MethodPost:
 		var input struct {
 			Recipient string
@@ -141,6 +178,13 @@ func shareTarget(root string, share config.FolderShare, rel string) (string, boo
 }
 
 func (s *Server) sharedFiles(w http.ResponseWriter, r *http.Request, u config.User) {
+	if r.Method == http.MethodPost {
+		s.shareMu.Lock()
+		defer s.shareMu.Unlock()
+	} else {
+		s.shareMu.RLock()
+		defer s.shareMu.RUnlock()
+	}
 	q := r.URL.Query()
 	share, owner, root, ok := s.incomingFolderShare(u.Name, q.Get("id"))
 	if !ok {
@@ -153,31 +197,64 @@ func (s *Server) sharedFiles(w http.ResponseWriter, r *http.Request, u config.Us
 		return
 	}
 	q.Set("path", rel)
-	r = r.Clone(r.Context())
-	switch {
-	case r.Method == http.MethodGet && q.Get("action") == "list":
-		r.URL.RawQuery = q.Encode()
-		s.list(w, r, owner)
-	case r.Method == http.MethodGet && q.Get("action") == "download":
-		r.URL.RawQuery = q.Encode()
-		s.download(w, r, owner)
-	case r.Method == http.MethodPut && q.Get("action") == "upload":
-		if !share.Write {
-			jerr(w, 403, "This folder is read-only")
-			return
+	r = r.Clone(context.WithValue(r.Context(), sharedKey{}, true))
+	q.Del("backup")
+	r.URL.RawQuery = q.Encode()
+	action := q.Get("action")
+	if r.Method == http.MethodGet {
+		switch action {
+		case "list":
+			s.list(w, r, owner)
+		case "download":
+			s.download(w, r, owner)
+		case "thumb":
+			s.thumb(w, r, owner)
+		case "view":
+			s.view(w, r, owner)
+		default:
+			jerr(w, 405, "Method not allowed")
 		}
-		// Accept only one path component as the upload name.
-		if !fsx.ValidName(q.Get("name")) {
+		return
+	}
+	if !share.Write {
+		jerr(w, 403, "This folder is read-only")
+		return
+	}
+	name := q.Get("name")
+	if r.Method == http.MethodPut && action == "upload" {
+		if !validSharedName(name) {
 			jerr(w, 400, "Invalid file name")
 			return
 		}
-		if _, ok := shareTarget(root, share, path.Join(r.URL.Query().Get("path"), q.Get("name"))); !ok {
-			jerr(w, 400, "Invalid shared file path")
+		if _, ok := shareTarget(root, share, path.Join(strings.TrimPrefix(rel, "/"+share.Path), name)); !ok {
+			jerr(w, 400, "Invalid upload target")
 			return
 		}
-		q.Del("backup")
-		r.URL.RawQuery = q.Encode()
 		s.upload(w, r, owner)
+		return
+	}
+	if r.Method != http.MethodPost || rel == "/"+share.Path {
+		jerr(w, 403, "Cannot change the shared root")
+		return
+	}
+	// Rebuild the request from the validated path. Never forward a caller's JSON as the owner.
+	body, err := json.Marshal(struct{ Path, Name string }{rel, name})
+	if err != nil {
+		jerr(w, 400, "Invalid request")
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	switch action {
+	case "mkdir":
+		s.mkdir(w, r, owner)
+	case "delete":
+		s.remove(w, r, owner)
+	case "rename":
+		if !validSharedName(name) {
+			jerr(w, 400, "Invalid name")
+			return
+		}
+		s.rename(w, r, owner)
 	default:
 		jerr(w, 405, "Method not allowed")
 	}

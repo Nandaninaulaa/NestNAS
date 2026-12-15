@@ -3,11 +3,14 @@
 Everything beyond the [README](../README.md): installing on each system, connecting devices, the network drive, external drives, smart search, security and known limitations.
 
 - [Install](#install)
+- [macOS](#macos)
 - [Connect a phone](#connect-a-phone)
 - [Network drive (WebDAV)](#network-drive-webdav)
 - [External drives](#external-drives)
+- [Movies](#movies)
 - [Smart search and people](#smart-search-and-people)
 - [Updates](#updates)
+- [Forgotten password](#forgotten-password)
 - [Ports](#ports)
 - [Security design](#security-design)
 - [Known limitations](#known-limitations)
@@ -24,6 +27,12 @@ irm https://raw.githubusercontent.com/Saransh-Jainbu/nestnas/main/install.ps1 | 
 ```
 
 The installers pick the right file for your computer, check its SHA-256 checksum, and set NestNAS to start automatically.
+
+Then finish setup on that same computer at `http://localhost:8080`. For safety, setup is not accepted from other devices. For a computer without a screen, such as a Raspberry Pi, forward the port over SSH and open the same address on your own computer:
+
+```bash
+ssh -L 8080:localhost:8080 you@the-nas-computer
+```
 
 ### Download
 
@@ -42,9 +51,39 @@ Get the file for your device from the [latest release](https://github.com/Sarans
 
 Linux builds are fully static and run on any distribution. Phones and tablets don't run NestNAS; they connect to it through the browser or the [Android app](#android-app).
 
+### Docker
+
+For a Linux computer or a Raspberry Pi that already runs Docker. The image works on Intel/AMD, 64-bit ARM and 32-bit ARM, and it runs as a normal user, not root. It uses host networking, so Docker Desktop on Windows and Mac is not supported yet (see [Known limitations](#known-limitations)).
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Saransh-Jainbu/nestnas/main/docker-compose.yml
+docker compose up -d
+```
+
+Or without Compose:
+
+```bash
+docker run -d --name nestnas --restart unless-stopped --network host \
+  -v nestnas-config:/config -v nestnas-data:/data ghcr.io/saransh-jainbu/nestnas:latest
+```
+
+**Finish setup.** Setup is only accepted from the computer NestNAS runs on, and a command run inside the container counts as that computer. From a terminal on it:
+
+```bash
+docker compose exec nestnas nestnas setup
+```
+
+It asks for the admin name, a password, the size, and whether to encrypt the files, then prints the recovery key if you turned encryption on. (With `docker run`, use `docker exec -it nestnas nestnas setup`; the `-it` is needed to type a password.) If you have a screen on that computer, you can also open `http://localhost:8080` and use the setup page.
+
+Then open `https://<address of this computer>:8443` from your other devices and follow [Connect a phone](#connect-a-phone).
+
+**Where things are kept.** `/config` holds the settings, certificates and encryption key file. `/data` holds your files; the setup page suggests `/data/NestNAS-Storage`. To keep files on a drive you already have, mount its folder at `/data` and run the container as the owner of that folder (see the comments in `docker-compose.yml`).
+
+**Updating.** Use `docker compose pull && docker compose up -d`. The **Install** button in Settings replaces the program file, which a container does not keep, so it does not work here. The image includes ffmpeg for [Movies](#movies). Tags: `latest`, the exact version (for example `0.12.0`), and `0.12`.
+
 ### Build from source
 
-Go 1.27 or newer:
+Go 1.27.5 or newer:
 
 ```bash
 git clone https://github.com/Saransh-Jainbu/nestnas.git
@@ -81,6 +120,82 @@ nestnas service uninstall    # removes autostart only; files and settings stay
 ```
 
 It runs as your normal user, no root needed: a systemd user unit (Linux), a LaunchAgent (macOS) or Task Scheduler (Windows). On a laptop, closing the lid suspends it and takes the NAS offline; `service install` prints the setting that prevents that.
+
+## macOS
+
+A tour of the dashboard on a Mac, with screenshots. It was tested on a MacBook Air (Apple M4) with macOS 26.6.2 and Safari 26.6.2, using a build from source (`nestnas 0.1.0-dev (go1.27.5, darwin/arm64)`, commit `9d4dc07`) started with `./nestnas serve`. The dashboard has changed a little since then, so your screen may differ in small ways. The full report is in [issue #70](https://github.com/Saransh-Jainbu/NestNAS/issues/70). The pictures use test files and a throwaway drive.
+
+Install as described [above](#install). The Apple silicon file is `nestnas-macos-arm64`. Then open `http://localhost:8080` in Safari on the same Mac.
+
+**Set up.** Choose a username, a password, how much space NestNAS may use and where files live.
+
+![Set up NestNAS](../assets/screenshots/macos/setup.png)
+
+**Sign in.**
+
+![Sign in](../assets/screenshots/macos/signin.png)
+
+**Files.** Drag files in or press **Upload**. You can rename, move, delete (to the Trash) and open images, PDFs, text and `.mov` videos in the viewer. The viewer does not show HEIC photos from an iPhone yet; they can still be uploaded, backed up and downloaded.
+
+![Files in gallery view](../assets/screenshots/macos/files.png)
+
+A video in the viewer:
+
+![A video in the viewer](../assets/screenshots/macos/video.png)
+
+**Large files.** A 1.1 GB file uploads in one go and is stored byte for byte.
+
+![A 1.1 GB file in the list](../assets/screenshots/macos/upload-large.png)
+
+**Search.** Finds files by name and, with smart search on, photos by what is in them.
+
+![Search](../assets/screenshots/macos/search.png)
+
+**Trash.** Deleted items can be restored.
+
+![Trash](../assets/screenshots/macos/trash.png)
+
+**Share links.** A link downloads one file without signing in. After **Revoke** the link stops working.
+
+![Share links](../assets/screenshots/macos/share-links.png)
+
+**Snapshots.** Take one, delete a file, then browse the snapshot and restore it.
+
+![Snapshots](../assets/screenshots/macos/snapshots.png)
+
+**Backup.** Copy a folder from the Mac. Running it again skips files that are already there.
+
+![Backup](../assets/screenshots/macos/backup.png)
+
+**Users.** Each person has a private folder and a storage limit. A person who is not an admin sees only their own files and none of the admin tabs.
+
+![Users](../assets/screenshots/macos/users.png)
+![A normal user's Files page](../assets/screenshots/macos/guest.png)
+
+**Health.** macOS gives fewer readings than Linux or Windows: the drive temperature shows "Not reported", drive health (SMART) shows "Not available", and the processor and memory readings show zero.
+
+![Health](../assets/screenshots/macos/health.png)
+
+**Connect & security.** The addresses, QR codes and certificate downloads. The QR codes and addresses are covered in these pictures.
+
+![Connect & security](../assets/screenshots/macos/connect.png)
+![Addresses, certificate and network drive](../assets/screenshots/macos/connect-2.png)
+![Network drive, Tailscale and encryption](../assets/screenshots/macos/connect-3.png)
+
+**Network.** Your connection, the router and the devices found. Addresses are covered in the picture.
+
+![Network](../assets/screenshots/macos/network.png)
+
+**Settings.**
+
+![Settings](../assets/screenshots/macos/settings.png)
+![Settings: updates and password](../assets/screenshots/macos/settings-2.png)
+
+**Encryption.** Turning it on encrypts the stored files in the background. After a restart, with "Open files without asking after a restart" turned off, the dashboard shows that files are locked until you enter the passphrase. Turning it off decrypts everything again.
+
+![Files are locked](../assets/screenshots/macos/encryption-locked.png)
+
+**Not tested on the Mac:** autostart (`nestnas service install`), the installer script, updating in place, the Finder network drive, pairing a phone, the Android app, People (face recognition), external drives, Tailscale and the trusted address with DuckDNS.
 
 ## Connect a phone
 
@@ -121,6 +236,10 @@ Address: `https://<laptop-ip>:8443/dav/`, with your NestNAS username and passwor
 
 Deleting over WebDAV moves to the trash. Tested with the GNOME client; Finder and Windows follow their standard WebDAV support but haven't been tried on real machines.
 
+## Share links
+
+A link lets anyone who has it download one file, until it expires or you remove it on the Sharing tab. It stays with the file when you rename or move it in NestNAS, and ends when you delete the file.
+
 ## External drives
 
 Pick the drive on the setup page (or later in **Settings → Storage location**). The picker shows free space and warns about limits: FAT32 can't hold files over 4 GB, and NTFS and exFAT don't keep Linux permissions.
@@ -132,6 +251,32 @@ Unplug and replug whenever you like:
 - A file being uploaded at that moment fails and must be sent again.
 
 **Moving the storage** (Settings → Storage location) copies only NestNAS's own data to the new folder, checks the copy, then switches over. The old copy is kept unless you tick "delete".
+
+## Movies
+
+Put videos in a folder called `Movies` at the top of your files; subfolders are fine. The **Movies** tab lists them, remembers where you stopped, and plays them on phones, tablets and computers.
+
+- **Names:** `The Matrix (1999).mkv` shows as "The Matrix", 1999.
+- **TV shows:** files with a season and episode in the name (`From.S01E02.mkv` or `From 1x02.mkv`) are grouped into one card per show. A file named only `S01E02.mkv` takes the show's name from its folder.
+- **Continue watching:** what you have not finished, and the next episode of a show. When an episode ends, the next one starts after 10 seconds unless you cancel.
+- **Watched:** ticked when you reach the end. The tick on each card also marks or unmarks it by hand.
+- **Posters:** a picture with the same name (`The Matrix (1999).jpg`), or `poster.jpg` in a folder that holds one video. Otherwise a frame from the video.
+- **Subtitles:** `.srt`, `.vtt`, `.ass` or `.ssa` files with the same name (`Film.en.srt`), or a `Subs` folder beside a single video, plus the tracks inside the file. **−0.5s / +0.5s** fixes timing.
+- **Audio:** choose the track from the menu. Surround sound is kept up to 5.1 when converting.
+
+**ffmpeg** is optional. Without it, only formats your browser already plays work (usually MP4 and WebM). With it installed on the computer that runs NestNAS, everything else is converted while you watch:
+
+```bash
+sudo apt install ffmpeg      # Ubuntu, Debian, Raspberry Pi OS
+brew install ffmpeg          # macOS
+winget install ffmpeg        # Windows (restart NestNAS afterwards)
+```
+
+- **Original** in the quality menu plays your file untouched, at full quality. It is offered when the device can play it.
+- Converting is heavy work for the computer. If playback stutters, choose 720p or 480p. At most two videos are converted at once.
+- Converted video is held in memory only, so encrypted storage stays encrypted on the drive.
+- HDR films are converted to normal colours, if your ffmpeg has the `zscale` filter (the Ubuntu and Debian packages do). Without it they look pale.
+- Picture subtitles (Blu-ray, DVD) restart the video when switched on.
 
 ## Smart search and people
 
@@ -150,9 +295,55 @@ Everything runs inside NestNAS in pure Go, on your computer. The only network us
 
 The first pass takes about a second per photo; after that only new photos are processed. Results are good, not perfect. Face data stays on your drive, and turning face recognition off deletes it.
 
+## Appearance
+
+**Settings → Appearance** lets each user switch between **Auto** (follows your device's light or dark setting), **Light**, and **Dark** themes.
+
 ## Updates
 
 **Settings → About NestNAS → Check for updates** asks GitHub for the newest version; nothing is checked unless you press it. Admins can install the update in place: NestNAS downloads the file for this computer, checks it against the release's checksums, replaces itself and restarts. Everyone signs in again afterwards, and encrypted storage stays locked until unlocked unless auto-unlock is on. The desktop app and builds from source link to the release instead.
+
+## Forgotten password
+
+If you forget a user's password, stop NestNAS on the computer that stores its settings. For a manually started server, press **Ctrl+C** in its terminal. For an installed background service, run the stop command for your system:
+
+```bash
+# Linux (systemd user service)
+systemctl --user stop nestnas.service
+
+# macOS (LaunchAgent)
+launchctl unload "$HOME/Library/LaunchAgents/io.nestnas.server.plist"
+```
+
+On Windows, stop the scheduled task from Command Prompt or PowerShell:
+
+```powershell
+schtasks /End /TN NestNAS
+```
+
+The Linux desktop app package installs `nestnas-desktop`, not the `nestnas` command. Desktop app users should download the `nestnas` binary for their system from the [latest release](https://github.com/Saransh-Jainbu/nestnas/releases/latest) and close the desktop app before resetting the password.
+
+Once stopped, reset the password:
+
+```bash
+nestnas user reset-password --home "PATH" admin
+```
+
+Replace `admin` with the account name and `"PATH"` with the settings folder used by NestNAS. If NestNAS uses its default settings folder, you can omit `--home "PATH"` and run `nestnas user reset-password admin`. The command verifies the settings exist, then takes a lock shared with the server so a reset cannot be overwritten by stale in-memory settings. It asks for the new password twice without displaying it. Passwords must be at least 8 characters. Start the service or desktop app again after the reset:
+
+```bash
+# Linux (systemd user service)
+systemctl --user start nestnas.service
+
+# macOS (LaunchAgent)
+launchctl load -w "$HOME/Library/LaunchAgents/io.nestnas.server.plist"
+```
+
+On Windows, start the scheduled task:
+
+```powershell
+schtasks /Run /TN NestNAS
+```
 
 ## Ports
 
@@ -164,7 +355,7 @@ The first pass takes about a second per photo; after that only new photos are pr
 
 ## Security design
 
-- **Passwords:** PBKDF2-HMAC-SHA256 (200k iterations), per-user salt, constant-time compare, rate-limited logins.
+- **Passwords:** PBKDF2-HMAC-SHA256 (600k iterations; hashes from older versions are upgraded at the next sign-in), per-user salt, constant-time compare, rate-limited logins.
 - **Sessions:** random 256-bit tokens in `HttpOnly; SameSite=Strict` cookies, and an origin check on every change.
 - **Files:** every path is resolved inside the user's own folder, including through symlinks.
 - **In transit:** TLS 1.3 only, with a private certificate authority name-constrained to private addresses, so even a leaked key can't impersonate a public website.
@@ -176,27 +367,30 @@ The key-derivation code is checked against the official RFC test vectors and Ope
 ## Known limitations
 
 - **Early software:** no independent security audit yet, and the encryption format is NestNAS's own.
-- **Tested on Ubuntu Linux and Windows 11.** On Windows the unit tests and the full end-to-end test (with and without encryption) pass, and the program and desktop window were run. Not yet tried there: autostart (Task Scheduler), the installer script, updating in place, and mapping the network drive in File Explorer. The macOS and Raspberry Pi builds are published but haven't been run on real machines; the same goes for Tailscale and iPhone and Mac clients.
+- **Mostly tested on Ubuntu Linux and Windows 11.** On Windows the unit tests and the full end-to-end test (with and without encryption) pass, and the program and desktop window were run. Not yet tried there: autostart (Task Scheduler), the installer script, updating in place, and mapping the network drive in File Explorer. On macOS the unit tests and the full end-to-end test (with and without encryption) pass, including on an Apple silicon Mac, but everyday use (smart search and people, the installer, autostart, updating in place, external drives and the Finder network drive) hasn't been checked. The Raspberry Pi builds are published but haven't been run on real hardware; the same goes for Tailscale and iPhone and Mac clients, apart from movie playback in Safari on one Mac or iPad.
+- **Docker:** Linux hosts only, with host networking. Without it the certificate is issued for the container's address, not the computer's, and the Connect & security page lists the container's addresses, so Docker Desktop (Windows, Mac) is not supported yet. The image is built and checked in CI (start, setup from inside the container, restart); it has not been run on a Raspberry Pi or a NAS appliance.
 - **Not a backup of the drive:** versions and snapshots live on the same drive. Keep a second copy of anything irreplaceable.
 - **Encryption** protects a stolen or unplugged drive and your Wi-Fi traffic, not an unlocked NAS with malware on it. Lose both the passphrase and the recovery key and the files are gone by design.
 - **Photos:** search and people read JPEG, PNG and GIF (not HEIC or WebP yet).
 - **Phones:** iPhone Safari can't upload in the background, so keep the Backup page open.
 - **Health:** most USB drives don't report temperature or SMART data; with `smartmontools` installed NestNAS can read them (usually needs root or administrator rights). Windows shows everything except the processor temperature, which Windows only gives to administrators. macOS shows fewer readings.
-- Each new device needs the certificate once; sessions end when NestNAS restarts; there is no "forgot password" yet.
+- Each new device needs the certificate once; sessions end when NestNAS restarts.
 
 ## Share a folder with another NestNAS user
 
-Open the folder in **Files**, select **Share this folder**, and enter the
+Open the folder in **Files**, select **Share this folder**, and select the
 other person's NestNAS username. Choose read-only access for browsing and
-downloads, or read-write access to allow uploads and changes over WebDAV.
+downloads, or read-write access to upload, create folders, rename and delete items.
+Cancel or Escape closes the dialog without granting access.
 The recipient opens the folder from **Shared with me** in Files or in the
 WebDAV drive. If that WebDAV name is already taken, NestNAS adds a number.
 
 The folder stays in the owner's storage. New files and versions count
 against the owner's allowance, regardless of who writes them. WebDAV moves
-and copies through a share stay within that share. If you plan to rename
-or move a shared folder, remove the grant first and share the new folder
-path.
+and copies through a share stay within that share. Grants follow folders and their parents when moved
+or renamed in Files or WebDAV. Deleting a folder revokes all grants beneath
+it, even if you restore it or reuse the name. Open **Shared with me** again
+to find a renamed WebDAV folder, listed as **photos (alice)**.
 
 Either person can choose **Remove access** in Files. Removing a grant or
 an account's grants leaves the contents on disk. The separate administrator
