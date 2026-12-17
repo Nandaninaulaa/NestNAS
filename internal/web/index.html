@@ -1050,8 +1050,7 @@ async function tabFiles() {
       <span class="seg"><button id="vl" title="List view" aria-label="List view">${ico("list")}</button><button id="vg" title="Photo gallery" aria-label="Photo gallery">${ico("gridview")}</button></span>
       <button class="ghost ${state.group ? "on" : ""}" id="grp" title="Group by date" aria-pressed="${state.group}">${ico("calendar")} By date</button><button class="ghost" id="mk">${ico("plus")} New folder</button><button id="up">${ico("upload")} Upload</button><input type="file" id="file" multiple hidden></div>
     <div class="drop" id="drop">${ico("upload")} Drop files here to upload</div><div id="prog"></div>
-    <div class="flist" id="tbl"><div class="fhead mono"><span>Name</span><span class="h-sz">Size</span><span class="h-dt">Modified</span><span></span></div><div id="rows"></div></div><div class="gal" id="gal" hidden></div></div>
-    <div class="card" hidden id="folder-sharing" style="padding:16px 20px"></div>`;
+    <div class="flist" id="tbl"><div class="fhead mono"><span>Name</span><span class="h-sz">Size</span><span class="h-dt">Modified</span><span></span></div><div id="rows"></div></div><div class="gal" id="gal" hidden></div></div>`;
   if (!state.locked) {
     const panel = $("folder-sharing");
     folderSharesPanel(panel).catch(error => { panel.textContent = error.message; });
