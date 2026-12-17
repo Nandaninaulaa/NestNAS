@@ -12,6 +12,7 @@ type FolderShare struct {
 	Recipient string `json:"recipient"`
 	Path      string `json:"path"`
 	Write     bool   `json:"write"`
+	Accepted  bool   `json:"accepted"` // the recipient has said yes; until then the share gives no access
 }
 
 func (s *Store) FolderShares(user string) []FolderShare {
@@ -71,4 +72,30 @@ func (s *Store) removeFolderShares(match func(FolderShare) bool) error {
 		return err
 	}
 	return nil
+}
+
+// RespondFolderShare records the recipient's answer to a share. Saying yes opens the share;
+// saying no removes it, and the owner can offer it again.
+func (s *Store) RespondFolderShare(user, id string, accept bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, share := range s.c.FolderShares {
+		if share.ID != id || share.Recipient != user {
+			continue
+		}
+		if !accept {
+			return s.removeFolderShares(func(x FolderShare) bool { return x.ID == id })
+		}
+		if share.Accepted {
+			return nil
+		}
+		before := slices.Clone(s.c.FolderShares)
+		s.c.FolderShares[i].Accepted = true
+		if err := s.save(); err != nil {
+			s.c.FolderShares = before
+			return err
+		}
+		return nil
+	}
+	return ErrNotFound
 }

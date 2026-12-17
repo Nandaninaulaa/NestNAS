@@ -112,6 +112,7 @@ func New(st *config.Store, version string, port int) *Server {
 	m.HandleFunc("/api/list", s.authed(s.list))
 	m.HandleFunc("/api/folder-shares", s.authed(s.shareMutation(s.folderShares)))
 	m.HandleFunc("/api/folder-shares/revoke", s.authed(s.shareMutation(s.revokeFolderShare)))
+	m.HandleFunc("/api/folder-shares/respond", s.authed(s.shareMutation(s.respondFolderShare)))
 	m.HandleFunc("/api/shared-files", s.authed(s.sharedFiles))
 	m.HandleFunc("/api/download", s.authed(s.download))
 	m.HandleFunc("/api/upload", s.authed(s.upload))

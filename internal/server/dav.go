@@ -278,7 +278,7 @@ func (s *Server) davPropfind(w http.ResponseWriter, r *http.Request, u config.Us
 	if fi.IsDir() && r.Header.Get("Depth") != "0" {
 		if rel == "/" {
 			for _, share := range s.st.FolderShares(u.Name) {
-				if share.Recipient == u.Name {
+				if share.Recipient == u.Name && share.Accepted {
 					if collection := sharedDAVCollection(root); collection != "" {
 						davVirtualProps(w, collection, path.Base(collection))
 					}

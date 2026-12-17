@@ -81,3 +81,42 @@ func TestFolderGrantLifecycle(t *testing.T) {
 		t.Fatalf("after deletion: %+v", got)
 	}
 }
+
+func TestFolderShareNeedsAnswer(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Setup("owner", "password123", t.TempDir(), GB); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AddUser("recipient", "password123", GB, false); err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.AddFolderShare("owner", "recipient", "photos", false)
+	if err != nil || g.Accepted {
+		t.Fatalf("a new share must wait for an answer: %+v %v", g, err)
+	}
+	if err = s.RespondFolderShare("owner", g.ID, true); err != ErrNotFound {
+		t.Fatalf("only the recipient can answer, got %v", err)
+	}
+	if err = s.RespondFolderShare("recipient", g.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.FolderShares("recipient"); len(got) != 1 || !got[0].Accepted {
+		t.Fatalf("acceptance was not saved: %+v", got)
+	}
+	if err = s.RespondFolderShare("recipient", g.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.FolderShares("recipient"); len(got) != 0 {
+		t.Fatalf("rejecting must remove the share: %+v", got)
+	}
+	if err = s.RespondFolderShare("recipient", g.ID, true); err != ErrNotFound {
+		t.Fatalf("answering a removed share = %v, want ErrNotFound", err)
+	}
+}

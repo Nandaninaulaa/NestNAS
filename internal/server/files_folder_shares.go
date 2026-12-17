@@ -142,9 +142,31 @@ func (s *Server) revokeFolderShare(w http.ResponseWriter, r *http.Request, u con
 	}
 }
 
+func (s *Server) respondFolderShare(w http.ResponseWriter, r *http.Request, u config.User) {
+	if r.Method != http.MethodPost {
+		jerr(w, 405, "POST only")
+		return
+	}
+	var input struct {
+		ID     string
+		Accept bool
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	switch s.st.RespondFolderShare(u.Name, input.ID, input.Accept) {
+	case nil:
+		jsonOut(w, 200, map[string]bool{"ok": true})
+	case config.ErrNotFound:
+		jerr(w, 404, "Folder share not found")
+	default:
+		jerr(w, 500, "Could not save your answer")
+	}
+}
+
 func (s *Server) incomingFolderShare(recipient, id string) (config.FolderShare, config.User, string, bool) {
 	for _, share := range s.st.FolderShares(recipient) {
-		if share.Recipient != recipient || share.ID != id {
+		if share.Recipient != recipient || share.ID != id || !share.Accepted {
 			continue
 		}
 		owner, ok := s.st.User(share.Owner)

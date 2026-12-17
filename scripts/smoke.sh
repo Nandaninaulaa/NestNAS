@@ -106,6 +106,10 @@ GRANT=$(curl -s -b "$J" -X POST -d '{"recipient":"bob","path":"/docs"}' "$B/api/
   python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SF="$B/api/shared-files?id=$GRANT"
 DAV_SHARE="$B/dav/Shared%20with%20me/docs%20%28admin%29"
+chk "folder share: pending share gives no access" "$(code -b "$BJ" "$SF&action=list")" 404
+chk "folder share: pending share is not in WebDAV" "$(curl -s -u bob:bobpass123 -X PROPFIND -H 'Depth: 1' "$B/dav/" | grep -c 'Shared%20with%20me')" 0
+chk "folder share: only the recipient can answer" "$(code -b "$J" -X POST -d '{"id":"'"$GRANT"'","accept":true}' "$B/api/folder-shares/respond")" 404
+chk "folder share: recipient accepts" "$(code -b "$BJ" -X POST -d '{"id":"'"$GRANT"'","accept":true}' "$B/api/folder-shares/respond")" 200
 chk "folder share: login required" "$(code "$SF&action=list")" 401
 chk "folder share: appears in recipient Files" "$(curl -s -b "$BJ" "$B/api/folder-shares" | grep -c "$GRANT")" 1
 chk "folder share: appears in WebDAV" "$(curl -s -u bob:bobpass123 -X PROPFIND -H 'Depth: 1' "$B/dav/" | grep -c 'Shared%20with%20me')" 1
@@ -120,6 +124,11 @@ chk "folder share: revoked access refused" "$(code -b "$BJ" "$SF&action=list")" 
 chk "folder share: owner's file survives revoke" "$(curl -s -b "$J" "$B/api/download?path=/docs/f.txt")" hello
 GRANT=$(curl -s -b "$J" -X POST -d '{"recipient":"bob","path":"/docs","write":true}' "$B/api/folder-shares" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+chk "folder share: recipient can reject" "$(code -b "$BJ" -X POST -d '{"id":"'"$GRANT"'","accept":false}' "$B/api/folder-shares/respond")" 200
+chk "folder share: rejected share is gone" "$(curl -s -b "$J" "$B/api/folder-shares" | grep -c "$GRANT")" 0
+GRANT=$(curl -s -b "$J" -X POST -d '{"recipient":"bob","path":"/docs","write":true}' "$B/api/folder-shares" |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -s -o /dev/null -b "$BJ" -X POST -d '{"id":"'"$GRANT"'","accept":true}' "$B/api/folder-shares/respond"
 SF="$B/api/shared-files?id=$GRANT"
 DAV_SHARE="$B/dav/Shared%20with%20me/docs%20%28admin%29"
 chk "folder share: owner's quota applies" "$(code -b "$BJ" -X PUT --data-binary "@$T/big" "$SF&action=upload&name=big.bin")" 413
@@ -144,6 +153,7 @@ for transport in web dav; do
     $C -X PUT --data-binary @"$T/f.txt" "$B/api/upload?path=$parent/photos&name=original" >/dev/null
     grant=$($C -d "{\"recipient\":\"bob\",\"path\":\"$parent/photos\"}" "$B/api/folder-shares" |
       python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+    curl -s -o /dev/null -b "$BJ" -X POST -d "{\"id\":\"$grant\",\"accept\":true}" "$B/api/folder-shares/respond"
     shared="$B/api/shared-files?id=$grant"
     src="$parent"; dst="$parent-new"
     if [ "$op" = move ]; then dst="/docs$parent"; fi

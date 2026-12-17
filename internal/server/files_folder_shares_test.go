@@ -53,9 +53,10 @@ func TestShareTargetRejectsLinks(t *testing.T) {
 
 func TestIncomingAliases(t *testing.T) {
 	aliases := incomingAliases([]config.FolderShare{
-		{ID: "one", Owner: "alice", Recipient: "bob", Path: "family/photos"},
-		{ID: "two", Owner: "alice", Recipient: "bob", Path: "trip/photos"},
-		{ID: "three", Owner: "bob", Recipient: "alice", Path: "private"},
+		{ID: "one", Owner: "alice", Recipient: "bob", Path: "family/photos", Accepted: true},
+		{ID: "two", Owner: "alice", Recipient: "bob", Path: "trip/photos", Accepted: true},
+		{ID: "three", Owner: "bob", Recipient: "alice", Path: "private", Accepted: true},
+		{ID: "four", Owner: "alice", Recipient: "bob", Path: "waiting", Accepted: false},
 	}, "bob")
 	if len(aliases) != 2 || aliases["photos (alice)"] != "one" || aliases["photos (alice) (2)"] != "two" {
 		t.Fatalf("unexpected aliases: %v", aliases)
