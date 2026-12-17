@@ -523,6 +523,7 @@ dialog.notif::backdrop{background:rgba(0,0,0,.28)}
 .nempty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:30px 24px 36px;text-align:center;color:var(--mute);font-size:13px}
 .nempty .ic{width:30px;height:30px;color:var(--accent)}
 .nempty b{color:var(--text);font-size:15px}
+@media (min-width:901px){.top .bell{position:absolute;top:21px;right:14px}}
 @media (max-width:900px){dialog.notif{width:100%;max-width:none;margin:auto 0 0;border-radius:22px 22px 0 0;animation:sheetin .28s var(--ease)}}
 @media (min-width:901px){dialog.notif{margin:0;animation:rise .18s var(--ease)}}
 .bell .badge{position:absolute;top:-3px;right:-3px;min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:var(--bad);color:#fff;font:600 10px/16px var(--sans);text-align:center;box-sizing:border-box;pointer-events:none}
@@ -1023,9 +1024,9 @@ async function openNotifications() {
   if (bell && window.innerWidth > 900) {
     // On a wide screen it opens beside the bell, like a menu.
     const r = bell.getBoundingClientRect(), w = dialog.offsetWidth;
+    const hgt = dialog.offsetHeight;
     dialog.style.left = Math.max(12, Math.min(r.right + 12, window.innerWidth - w - 12)) + "px";
-    dialog.style.bottom = Math.max(12, window.innerHeight - r.bottom) + "px";
-    dialog.style.top = "auto";
+    dialog.style.top = Math.max(12, Math.min(r.top - 4, window.innerHeight - hgt - 12)) + "px";
   }
   const first = dialog.querySelector(".nact button");
   if (first) first.focus();
