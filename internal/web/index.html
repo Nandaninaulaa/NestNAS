@@ -492,11 +492,35 @@ main>*{animation:none}
 .share-dialog{width:min(420px,92vw);margin:auto;padding:24px;border-radius:20px;background:var(--panel);color:inherit;border:1px solid var(--line);overflow-wrap:anywhere}
 .share-dialog::backdrop{background:rgba(0,0,0,.55)}
 .share-dialog select{display:block;width:100%;padding:12px;margin:8px 0 16px;border:1px solid var(--line);border-radius:12px;color:inherit;background:var(--panel2)}
-.gal.shared-gallery{grid-template-columns:repeat(auto-fill,minmax(min(100%,215px),1fr))}
-.shared-gallery .shared-open{display:block;width:100%;padding:0;background:transparent;color:inherit}
-.shared-gallery .gname{display:block}
-.shared-gallery .toolbar{margin:0;padding:8px;gap:6px;flex-wrap:wrap}
-.shared-gallery .toolbar button{padding:6px;font-size:12px}
+.sh-panel{padding:14px 16px}
+.sh-head{font:600 12px/1.2 var(--sans);letter-spacing:.04em;text-transform:uppercase;color:var(--mute);margin:0 0 4px 4px}
+.sh-row{display:flex;align-items:center;gap:4px;min-width:0}
+.sh-open,.sh-info{display:flex;align-items:center;gap:12px;flex:1;min-width:0;padding:6px;border-radius:14px;text-align:left}
+button.sh-open{background:transparent;color:inherit;border:0;font:inherit;justify-content:flex-start}
+button.sh-open:hover{background:var(--tint);filter:none}
+.sh-ico{flex:none;width:40px;height:40px;border-radius:12px;background:var(--tint);color:var(--accent);display:grid;place-items:center}
+.sh-ico .ic{width:20px;height:20px}
+.sh-txt{min-width:0;display:flex;flex-direction:column;gap:1px}
+.sh-txt b{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sh-txt small{color:var(--mute);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sh-out{margin-top:6px;border-top:1px solid var(--line);padding-top:6px}
+.sh-out>summary{cursor:pointer;font:600 12px/1.2 var(--sans);letter-spacing:.04em;text-transform:uppercase;color:var(--mute);padding:6px 4px}
+.sh-view{margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.sh-bar{display:flex;align-items:center;gap:6px;min-width:0}
+.sh-bar .ib{flex:none}
+.sh-tools{display:flex;gap:8px;margin-top:10px}
+.sh-tools button{padding:7px 14px;font-size:13px}
+.sh-grid{margin-top:12px}
+.sh-grid .gcard{position:relative}
+.sh-grid .shared-open{display:block;width:100%;padding:0;background:transparent;color:inherit;border:0;font:inherit;text-align:left}
+.sh-grid .shared-open:hover{filter:none}
+.sh-grid .gname{white-space:nowrap;text-overflow:ellipsis;max-height:none}
+.sh-grid .gmore{position:absolute;top:6px;right:6px;z-index:2;width:30px;height:30px;background:rgba(0,0,0,.5);color:#fff}
+.sh-empty{margin:14px 4px 4px;color:var(--mute);font-size:14px}
+.share-dialog h2{font-size:18px;margin:0 0 4px}
+.sheet-list{display:flex;flex-direction:column;gap:8px;margin:14px 0}
+.sheet-list button,.share-dialog .sheet-x{width:100%}
+@media (max-width:640px){.share-dialog.sheet{width:100%;max-width:none;margin:auto 0 0;border-radius:20px 20px 0 0}}
 </style>
 </head>
 <body>
@@ -888,53 +912,91 @@ function shareDialog(title, fields, submit, save) {
   dialog.showModal();
 }
 
+const mk = (tag, cls, html) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (html != null) n.innerHTML = html;
+  return n;
+};
+
+function actionSheet(title, actions) {
+  const dialog = mk("dialog", "share-dialog sheet");
+  dialog.setAttribute("aria-label", title);
+  dialog.innerHTML = `<h2>${esc(title)}</h2><div class="sheet-list"></div><button type="button" class="ghost sheet-x">Cancel</button>`;
+  actions.forEach(a => {
+    const b = mk("button", a.danger ? "danger" : "ghost", esc(a.label));
+    b.type = "button";
+    b.onclick = () => { dialog.close(); a.run(); };
+    dialog.querySelector(".sheet-list").append(b);
+  });
+  dialog.querySelector(".sheet-x").onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function folderSharesPanel(container) {
   const folder = state.path;
   const username = state.me.name;
   const { shares, users } = await api("/api/folder-shares");
-  container.hidden = !users.length;
-  if (!users.length) return;
   if (!container.isConnected) return;
-  const owned = shares.filter(share => share.owner === username);
   const incoming = shares.filter(share => share.recipient === username);
-  container.innerHTML = `<div class="toolbar"><b>Shared with me</b>
-    <button class="ghost" id="share-current-folder" ${folder.split("/").some(Boolean) ? "" : "disabled"}>Share this folder</button></div>
-    <div id="incoming-folders"></div><div id="outgoing-folders"></div><div id="shared-folder-content"></div>`;
-  const shareButton = $("share-current-folder");
-  shareButton.onclick = () => shareDialog("Share this folder", `
-    <p class="small mute">${esc(folder)}</p>
-    <label>Share with<select name="recipient" required><option value="">Choose a user</option>
-    ${users.map(name => `<option>${esc(name)}</option>`).join("")}</select></label>
-    <label>Access<select name="access"><option value="read">Read only</option>
-    <option value="write">Read and write</option></select></label>`, "Share", async data => {
-      await api("/api/folder-shares", { body: { recipient: data.get("recipient"), path: folder, write: data.get("access") === "write" } });
-      await folderSharesPanel(container);
-    });
-  const showShares = (items, node, outgoing) => {
-    if (outgoing && items.length) node.innerHTML = "<b>Folders you shared</b>";
-    if (!outgoing && !items.length) node.textContent = "No folders have been shared with you.";
-    items.forEach(share => {
-      const row = document.createElement("div");
-      row.className = "toolbar";
-      const label = document.createElement(outgoing ? "span" : "button");
-      label.textContent = `${share.path} · ${outgoing ? share.recipient : share.owner} · ${share.write ? "Read and write" : "Read only"}`;
-      if (!outgoing) {
-        label.className = "ghost";
-        label.onclick = guard(() => openSharedFolder(share, "", $("shared-folder-content")));
-      }
-      const revoke = document.createElement("button");
-      revoke.className = "ghost";
-      revoke.textContent = "Remove access";
-      revoke.onclick = guard(async () => {
-        await api("/api/folder-shares/revoke", { body: { id: share.id } });
+  const owned = shares.filter(share => share.owner === username);
+  const shareButton = $("shr");
+  if (shareButton) {
+    shareButton.hidden = !users.length || !folder.split("/").some(Boolean);
+    shareButton.onclick = () => shareDialog("Share this folder", `
+      <p class="small mute">${esc(folder)}</p>
+      <label>Share with<select name="recipient" required><option value="">Choose a user</option>
+      ${users.map(name => `<option>${esc(name)}</option>`).join("")}</select></label>
+      <label>Access<select name="access"><option value="read">View only</option>
+      <option value="write">Can edit</option></select></label>`, "Share", async data => {
+        await api("/api/folder-shares", { body: { recipient: data.get("recipient"), path: folder, write: data.get("access") === "write" } });
         await folderSharesPanel(container);
       });
-      row.append(label, revoke);
-      node.append(row);
-    });
+  }
+  container.replaceChildren();
+  container.hidden = !incoming.length && !owned.length;
+  if (container.hidden) return;
+  const leaf = share => share.path.split("/").pop();
+  const access = share => share.write ? "Can edit" : "View only";
+  const view = mk("div", "sh-view");
+  view.hidden = true;
+  const removeButton = (share, label, text) => {
+    const b = mk("button", "ib", ico("x"));
+    b.type = "button";
+    b.title = label;
+    b.setAttribute("aria-label", `${label}: ${leaf(share)}`);
+    b.onclick = guard(() => shareDialog(label + "?", `<p>${esc(text)}</p>`, "Remove", async () => {
+      await api("/api/folder-shares/revoke", { body: { id: share.id } });
+      await folderSharesPanel(container);
+    }));
+    return b;
   };
-  showShares(incoming, $("incoming-folders"), false);
-  showShares(owned, $("outgoing-folders"), true);
+  if (incoming.length) {
+    container.append(mk("div", "sh-head", "Shared with you"));
+    incoming.forEach(share => {
+      const row = mk("div", "sh-row");
+      const open = mk("button", "sh-open", `<span class="sh-ico">${ico("folder")}</span><span class="sh-txt"><b>${esc(leaf(share))}</b><small>${esc(share.owner)} · ${access(share)}</small></span>`);
+      open.type = "button";
+      open.setAttribute("aria-label", `Open ${leaf(share)}, shared by ${share.owner}`);
+      open.onclick = guard(() => openSharedFolder(share, "", view));
+      row.append(open, removeButton(share, "Remove from my list", `${leaf(share)} from ${share.owner} will disappear from your list. They can share it with you again.`));
+      container.append(row);
+    });
+  }
+  if (owned.length) {
+    const out = mk("details", "sh-out");
+    out.append(mk("summary", null, `Shared by you · ${owned.length}`));
+    owned.forEach(share => {
+      const row = mk("div", "sh-row");
+      row.append(mk("div", "sh-info", `<span class="sh-ico">${ico("users")}</span><span class="sh-txt"><b>${esc(leaf(share))}</b><small>${esc(share.recipient)} · ${access(share)}</small></span>`),
+        removeButton(share, "Stop sharing", `${share.recipient} will no longer see ${leaf(share)}. Your files are not touched.`));
+      out.append(row);
+    });
+    container.append(out);
+  }
+  container.append(view);
 }
 
 async function openSharedFolder(share, rel, container) {
@@ -942,38 +1004,33 @@ async function openSharedFolder(share, rel, container) {
     id: share.id, action, path: target, ...(name ? { name } : {}),
   });
   const { items } = await api(endpoint("list", rel));
+  container.hidden = false;
   container.replaceChildren();
-  const heading = document.createElement("p");
-  heading.textContent = share.path + (rel ? "/" + rel : "");
-  container.append(heading);
-  if (rel) {
-    const back = document.createElement("button");
-    back.className = "ghost";
-    back.textContent = "Parent folder";
-    back.onclick = guard(() => openSharedFolder(share, rel.split("/").slice(0, -1).join("/"), container));
-    container.append(back);
-  }
+  const leaf = share.path.split("/").pop();
+  const bar = mk("div", "sh-bar");
+  const back = mk("button", "ib", `<span style="display:inline-flex;transform:scaleX(-1)">${ico("chev")}</span>`);
+  back.type = "button";
+  back.title = back.ariaLabel = rel ? "Up one folder" : "Close";
+  back.onclick = guard(() => rel
+    ? openSharedFolder(share, rel.split("/").slice(0, -1).join("/"), container)
+    : (container.hidden = true, container.replaceChildren()));
+  bar.append(back, mk("div", "sh-txt", `<b>${esc(rel ? rel.split("/").pop() : leaf)}</b><small>${esc(share.owner)} · ${share.write ? "Can edit" : "View only"}</small>`));
+  container.append(bar);
   const here = name => rel ? rel + "/" + name : name;
   const refresh = () => openSharedFolder(share, rel, container);
   const mutate = async (action, target, name) => {
     await api(endpoint(action, target, name), { method: "POST" });
     await refresh();
   };
-  const tools = document.createElement("div");
-  tools.className = "toolbar";
-  container.append(tools);
-  const button = (parent, text, run) => {
-    const b = document.createElement("button");
-    b.className = "ghost";
-    b.textContent = text;
-    b.onclick = guard(run);
-    parent.append(b);
-  };
   const nameField = name => `<label>Name<input name="name" required pattern="[^/]+" value="${esc(name)}"></label>`;
+  const download = target => { location.href = endpoint("download", target); };
   if (share.write) {
-    button(tools, "New folder", () => shareDialog("New folder", nameField(""), "Create",
+    const tools = mk("div", "sh-tools");
+    const newFolder = mk("button", "ghost", `${ico("plus")} New folder`);
+    newFolder.type = "button";
+    newFolder.onclick = guard(() => shareDialog("New folder", nameField(""), "Create",
       data => mutate("mkdir", here(data.get("name")))));
-    const picker = document.createElement("input");
+    const picker = mk("input");
     picker.type = "file";
     picker.multiple = true;
     picker.hidden = true;
@@ -985,23 +1042,23 @@ async function openSharedFolder(share, rel, container) {
         }
       } finally { await refresh(); }
     });
-    tools.append(picker);
-    button(tools, "Upload", () => picker.click());
+    const upload = mk("button", "ghost", `${ico("upload")} Upload`);
+    upload.type = "button";
+    upload.onclick = () => picker.click();
+    tools.append(newFolder, upload, picker);
+    container.append(tools);
   }
-  const gallery = document.createElement("div");
-  gallery.className = "gal shared-gallery";
-  container.append(gallery);
-  if (!items.length) gallery.textContent = "This folder is empty";
+  if (!items.length) container.append(mk("p", "sh-empty", "This folder is empty"));
+  const grid = mk("div", "gal sh-grid");
+  container.append(grid);
   const previews = items.filter(it => !it.dir && kindOf(it.name));
   const viewer = previews.map(it => ({ name: it.name, path: here(it.name), kind: kindOf(it.name) }));
   for (const item of items) {
     const target = here(item.name);
-    const card = document.createElement("div");
-    card.className = "gcard";
-    const open = document.createElement("button");
-    open.className = "shared-open";
-    const image = document.createElement("span");
-    image.className = "gimg";
+    const card = mk("div", "gcard");
+    const open = mk("button", "shared-open");
+    open.type = "button";
+    const image = mk("span", "gimg");
     const fallback = () => { image.innerHTML = `<span class="gico k-${iconKind(item)}">${ico(iconKind(item))}</span>`; };
     if (!item.dir && /\.(jpe?g|png|gif)$/i.test(item.name)) {
       const img = new Image();
@@ -1011,26 +1068,31 @@ async function openSharedFolder(share, rel, container) {
       img.src = endpoint("thumb", target) + "&w=384";
       image.append(img);
     } else fallback();
-    const label = document.createElement("span");
-    label.className = "gname";
+    const label = mk("span", "gname");
     label.textContent = item.name;
+    label.title = item.name;
     open.append(image, label);
     open.onclick = guard(() => {
       if (item.dir) return openSharedFolder(share, target, container);
       if (previews.includes(item)) return openViewer(viewer, previews.indexOf(item), endpoint);
-      location.href = endpoint("download", target);
+      download(target);
     });
-    const actions = document.createElement("div");
-    actions.className = "toolbar";
-    if (!item.dir) button(actions, "Download", () => { location.href = endpoint("download", target); });
+    card.append(open);
     if (share.write) {
-      button(actions, "Rename", () => shareDialog("Rename", nameField(item.name), "Rename",
-        data => mutate("rename", target, data.get("name"))));
-      button(actions, "Delete", () => shareDialog("Move to owner's trash?", `<p>${esc(item.name)}</p>`, "Delete",
-        () => mutate("delete", target)));
+      const more = mk("button", "ib gmore", ico("more"));
+      more.type = "button";
+      more.title = more.ariaLabel = `Actions for ${item.name}`;
+      more.onclick = e => {
+        e.stopPropagation();
+        actionSheet(item.name, [
+          ...(item.dir ? [] : [{ label: "Download", run: () => download(target) }]),
+          { label: "Rename", run: () => shareDialog("Rename", nameField(item.name), "Rename", data => mutate("rename", target, data.get("name"))) },
+          { label: "Delete", danger: true, run: () => shareDialog("Move to the owner's trash?", `<p>${esc(item.name)}</p>`, "Delete", () => mutate("delete", target)) },
+        ]);
+      };
+      card.append(more);
     }
-    card.append(open, actions);
-    gallery.append(card);
+    grid.append(card);
   }
 }
 
@@ -1045,10 +1107,10 @@ async function tabFiles() {
         <div class="chips">${state.encrypted ? `<span class="chip">${ico("lock")} Encrypted</span>` : ""}${state.tls ? `<span class="chip">${ico("shield")} HTTPS</span>` : ""}<span class="chip dim">${fmt(Math.max(0, quota - used))} free</span></div></div>
     </div>
     ${state.locked ? `<div class="card" style="border-color:var(--accent);padding:16px 20px;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap"><span>${ico("lock")} Files are locked. Names are visible, but opening, previewing and uploading need your passphrase.</span><button id="ul" class="ghost">Unlock</button></div>` : ""}
-    <div class="card" hidden id="folder-sharing" style="padding:16px 20px"></div>
+    <div class="card sh-panel" hidden id="folder-sharing"></div>
     <div class="card files" id="fcard"><div class="selbar" id="selbar" hidden><button class="ib" id="sx" aria-label="Clear selection">${ico("x")}</button><b id="sc"></b><span style="flex:1"></span><button class="ghost" id="sa">Select all</button><i class="selbreak"></i><button class="ghost" id="sd">${ico("download")} Download</button><button class="ghost" id="smv">${ico("folder")} Move to…</button><button class="danger" id="sr">${ico("trash")} <span class="sel-long">Move to trash</span><span class="sel-short">Trash</span></button></div><div class="toolbar" style="margin-top:0"><div class="crumbs" id="crumbs"></div>
       <span class="seg"><button id="vl" title="List view" aria-label="List view">${ico("list")}</button><button id="vg" title="Photo gallery" aria-label="Photo gallery">${ico("gridview")}</button></span>
-      <button class="ghost ${state.group ? "on" : ""}" id="grp" title="Group by date" aria-pressed="${state.group}">${ico("calendar")} By date</button><button class="ghost" id="mk">${ico("plus")} New folder</button><button id="up">${ico("upload")} Upload</button><input type="file" id="file" multiple hidden></div>
+      <button class="ghost ${state.group ? "on" : ""}" id="grp" title="Group by date" aria-pressed="${state.group}">${ico("calendar")} By date</button><button class="ghost" id="mk">${ico("plus")} New folder</button><button class="ghost" id="shr" hidden>${ico("users")} Share</button><button id="up">${ico("upload")} Upload</button><input type="file" id="file" multiple hidden></div>
     <div class="drop" id="drop">${ico("upload")} Drop files here to upload</div><div id="prog"></div>
     <div class="flist" id="tbl"><div class="fhead mono"><span>Name</span><span class="h-sz">Size</span><span class="h-dt">Modified</span><span></span></div><div id="rows"></div></div><div class="gal" id="gal" hidden></div></div>`;
   if (!state.locked) {
