@@ -141,11 +141,15 @@ func (s *Server) dav(h davHandler) http.HandlerFunc {
 		}
 		// Only shared reads need to pin grants during a long download.
 		handled := func() bool {
-			if !mutation {
-				s.shareMu.RLock()
-				defer s.shareMu.RUnlock()
+			if mutation {
+				return s.davFolderShares(w, r, u, root, raw, h)
 			}
-			return s.davFolderShares(w, r, u, root, raw, h)
+			// Let go of the lock when the transfer starts, not when it ends (see share_lock.go).
+			s.shareMu.RLock()
+			lock := &releaseOnce{fn: s.shareMu.RUnlock}
+			defer lock.release()
+			sw, sr := streaming(w, r, lock)
+			return s.davFolderShares(sw, sr, u, root, raw, h)
 		}()
 		if !handled {
 			h(w, r, u, root, path.Clean(raw))

@@ -200,13 +200,17 @@ func shareTarget(root string, share config.FolderShare, rel string) (string, boo
 }
 
 func (s *Server) sharedFiles(w http.ResponseWriter, r *http.Request, u config.User) {
+	// Hold the share lock while the grant is resolved and the target opened, and let go when a
+	// download or upload starts moving bytes (see share_lock.go).
+	var lock *releaseOnce
 	if r.Method == http.MethodPost {
 		s.shareMu.Lock()
-		defer s.shareMu.Unlock()
+		lock = &releaseOnce{fn: s.shareMu.Unlock}
 	} else {
 		s.shareMu.RLock()
-		defer s.shareMu.RUnlock()
+		lock = &releaseOnce{fn: s.shareMu.RUnlock}
 	}
+	defer lock.release()
 	q := r.URL.Query()
 	share, owner, root, ok := s.incomingFolderShare(u.Name, q.Get("id"))
 	if !ok {
@@ -220,6 +224,9 @@ func (s *Server) sharedFiles(w http.ResponseWriter, r *http.Request, u config.Us
 	}
 	q.Set("path", rel)
 	r = r.Clone(context.WithValue(r.Context(), sharedKey{}, true))
+	if r.Method == http.MethodGet || r.Method == http.MethodPut {
+		w, r = streaming(w, r, lock)
+	}
 	q.Del("backup")
 	r.URL.RawQuery = q.Encode()
 	action := q.Get("action")
