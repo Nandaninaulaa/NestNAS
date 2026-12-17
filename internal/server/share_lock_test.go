@@ -12,14 +12,15 @@ import (
 // A writer that is waiting for the lock must get it as soon as a transfer starts, not when it ends.
 func lockFreeSoon(t *testing.T, mu *sync.RWMutex) bool {
 	t.Helper()
-	done := make(chan struct{})
-	go func() { mu.Lock(); mu.Unlock(); close(done) }()
-	select {
-	case <-done:
-		return true
-	case <-time.After(300 * time.Millisecond):
-		return false
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if mu.TryLock() {
+			mu.Unlock()
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	return false
 }
 
 func TestShareLockReleasedWhenDownloadStarts(t *testing.T) {
@@ -63,6 +64,8 @@ func TestShareLockReleasedOnce(t *testing.T) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("x"))
 	lock.release() // a second release must not unlock someone else's hold
-	mu.RLock()
-	mu.RUnlock()
+	if !mu.TryLock() {
+		t.Fatal("the lock should be free after the first release")
+	}
+	mu.Unlock()
 }
