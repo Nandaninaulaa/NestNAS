@@ -481,14 +481,18 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 	var copyErr error
 	for offset := int64(0); offset < m.Size; {
 		part := uploadPart(dir, offset)
-		rs, _, closePart, e := s.openContent(part)
+		rs, fi, closePart, e := s.openContent(part)
 		if e != nil {
 			copyErr = e
 			break
 		}
-		amount := m.Size - offset
-		if amount > uploadChunkSize {
-			amount = uploadChunkSize
+		// An interrupted upload may have a shorter committed chunk.
+		// Check its plaintext length rather than assuming a fixed chunk size.
+		amount := s.plainSize(part, fi)
+		if amount <= 0 || amount > uploadChunkSize || amount > m.Size-offset {
+			closePart()
+			copyErr = errors.New("invalid chunk size")
+			break
 		}
 		k, e := io.Copy(cw, io.LimitReader(newDiskGuard(rs, root), amount+1))
 		closePart()
