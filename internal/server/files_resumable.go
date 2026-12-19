@@ -143,7 +143,7 @@ func (s *Server) uploadSessionStart(w http.ResponseWriter,r *http.Request,u conf
  if r.Method!=http.MethodPost { jerr(w,405,"POST only");return }
  var d struct { Path string `json:"path"`; Name string `json:"name"`; Size int64 `json:"size"`; Backup bool `json:"backup"`; MTime int64 `json:"mtime"` }
  if !readJSON(w,r,&d) { return }
- if !fsx.ValidName(d.Name) || d.Size<0 { jerr(w,400,"bad upload target");return }
+ if !fsx.ValidName(d.Name) || d.Size<0 || len(d.Name)>255 || len(d.Path)>2048 { jerr(w,400,"bad upload target");return }
  root,folder,err:=s.resolve(u,d.Path)
  if err!=nil { jerr(w,400,"bad upload target");return }
  if d.Backup {
@@ -157,7 +157,7 @@ func (s *Server) uploadSessionStart(w http.ResponseWriter,r *http.Request,u conf
  q.mu.Lock()
  defer q.mu.Unlock()
  cleanUploadSessions(root)
- if s.storedBytes(q,root)+d.Size>u.QuotaBytes { jerr(w,413,quotaMessage(r));return }
+ if d.Size>u.QuotaBytes || s.storedBytes(q,root)>u.QuotaBytes-d.Size { jerr(w,413,quotaMessage(r));return }
  if free,ok:=diskFreeFn(root);ok && uint64(d.Size)>0 && (free<uint64(config.GB/20) || (free-uint64(config.GB/20))/2 < uint64(d.Size)) {
   jerr(w,507,"The laptop's disk is nearly full");return
  }
@@ -170,6 +170,7 @@ func (s *Server) uploadSessionStart(w http.ResponseWriter,r *http.Request,u conf
  if e!=nil { jerr(w,500,"can't prepare upload");return }
  var random [24]byte
  if _,e=rand.Read(random[:]);e!=nil { jerr(w,500,"can't prepare upload");return }
+ if sessions,e:=os.ReadDir(base);e!=nil || len(sessions)>=64 { jerr(w,429,"Too many active uploads. Finish or cancel an earlier upload.");return }
  id:=hex.EncodeToString(random[:])
  dir:=filepath.Join(base,id)
  if e=os.Mkdir(dir,0700);e!=nil { jerr(w,500,"can't prepare upload");return }
