@@ -196,6 +196,12 @@ func (s *Server) uploadSessionStart(w http.ResponseWriter, r *http.Request, u co
 		jerr(w, 405, "POST only")
 		return
 	}
+	atomic.AddInt32(&s.activeWrites, 1)
+	defer atomic.AddInt32(&s.activeWrites, -1)
+	if s.isMoving() {
+		jerr(w, 503, storageMovingMsg)
+		return
+	}
 	var d struct {
 		Path   string `json:"path"`
 		Name   string `json:"name"`
