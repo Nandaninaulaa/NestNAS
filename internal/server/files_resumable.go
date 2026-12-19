@@ -69,7 +69,7 @@ func readUploadMeta(dir string) (uploadSession, error) {
 	if err != nil {
 		return m, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if err = json.NewDecoder(io.LimitReader(f, 4096)).Decode(&m); err != nil {
 		return m, err
 	}
@@ -363,7 +363,7 @@ func (s *Server) uploadSessionChunk(w http.ResponseWriter, r *http.Request, u co
 	}
 	cw, err := s.newContentWriter(f)
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		os.Remove(part)
 		contentErr(w, err)
 		return
@@ -473,7 +473,7 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 	defer func() { done(); os.Remove(tmp.Name()) }()
 	cw, err := s.newContentWriter(tmp)
 	if err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		contentErr(w, err)
 		return
 	}
