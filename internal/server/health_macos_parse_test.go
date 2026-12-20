@@ -102,7 +102,7 @@ func TestMacCPUOnDemand(t *testing.T) {
 		if len(m.hist) != 1 || !time.Now().Equal(start) {
 			t.Fatal("sampling waited for top")
 		}
-		time.Sleep(macCPUPoll)
+		time.Sleep(2 * time.Second)
 		m.requestMacCPU(read)
 		synctest.Wait()
 		if calls != 1 {
@@ -112,6 +112,12 @@ func TestMacCPUOnDemand(t *testing.T) {
 		synctest.Wait()
 		if got := m.macCPU.latest(time.Now()); got == nil || *got != 25 {
 			t.Fatalf("reading: %v", got)
+		}
+		// Even after the probe completes, dashboard refreshes must be throttled.
+		m.requestMacCPU(read)
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatal("probe restarted before five-second interval")
 		}
 		time.Sleep(time.Minute)
 		if calls != 1 || m.macCPU.latest(time.Now()) != nil {

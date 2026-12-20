@@ -638,14 +638,14 @@ func healthAlerts(d driveReport, cpuT *float64, memPct float64, bat batteryInfo)
 }
 
 // macCPUProbe is protected by monitor.mu. Only Health requests launch top.
-// Multiple viewers share one measurement per dashboard refresh interval.
+// Multiple viewers share one measurement per five-second probe interval.
 type macCPUProbe struct {
 	running bool
 	started time.Time
 	value   *float64
 }
 
-const macCPUPoll = 2 * time.Second
+const macCPUPoll = 5 * time.Second
 
 func (m *monitor) requestMacCPU(read func() (float64, bool)) {
 	m.mu.Lock()
