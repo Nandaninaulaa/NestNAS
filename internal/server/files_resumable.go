@@ -481,11 +481,6 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 		jerr(w, 413, quotaMessage(r))
 		return
 	}
-	_, folder, err := s.resolve(u, m.Path)
-	if err != nil {
-		jerr(w, 400, "bad destination")
-		return
-	}
 	atomic.AddInt32(&s.activeWrites, 1)
 	defer atomic.AddInt32(&s.activeWrites, -1)
 	if s.isMoving() {
@@ -559,7 +554,7 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 		jerr(w, 413, quotaMessage(r))
 		return
 	}
-	_, folder, err = s.resolve(u, m.Path)
+	_, folder, err := s.resolve(u, m.Path)
 	if err != nil {
 		jerr(w, 400, "bad destination")
 		return
