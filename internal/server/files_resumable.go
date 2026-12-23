@@ -15,12 +15,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Saransh-Jainbu/nestnas/internal/config"
 	"github.com/Saransh-Jainbu/nestnas/internal/fsx"
 )
+
+// Active sessions are claimed under the user quota lock; cleanup must not remove them.
+var activeUploadSessions sync.Map
 
 const uploadsName = ".uploads"
 const uploadChunkSize int64 = 4 << 20
@@ -139,6 +143,9 @@ func cleanUploadSessions(root string) {
 			continue
 		}
 		p := filepath.Join(base, d.Name())
+		if _, active := activeUploadSessions.Load(p); active {
+			continue
+		}
 		m, e := readUploadMeta(p)
 		if e == nil && m.ID == d.Name() {
 			if m.Updated < cutoff {
@@ -302,6 +309,22 @@ func (s *Server) uploadSessionStatus(w http.ResponseWriter, r *http.Request, u c
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	cleanUploadSessions(root)
+	if r.URL.Query().Get("id") == "" {
+		sessions := make([]uploadSession, 0)
+		base := filepath.Join(root, uploadsName)
+		entries, _ := os.ReadDir(base)
+		for _, entry := range entries {
+			if !entry.IsDir() || !validUploadID(entry.Name()) {
+				continue
+			}
+			m, err := readUploadMeta(filepath.Join(base, entry.Name()))
+			if err == nil && m.ID == entry.Name() {
+				sessions = append(sessions, m)
+			}
+		}
+		jsonOut(w, 200, map[string]interface{}{"sessions": sessions})
+		return
+	}
 	_, _, m, e := s.sessionFor(u, r.URL.Query().Get("id"))
 	if e != nil {
 		jerr(w, 404, "upload session not found or expired")
@@ -322,12 +345,22 @@ func (s *Server) uploadSessionChunk(w http.ResponseWriter, r *http.Request, u co
 	}
 	q := s.quotaOf(u.Name)
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			q.mu.Unlock()
+		}
+	}()
 	root, dir, m, err := s.sessionFor(u, r.URL.Query().Get("id"))
 	if err != nil {
 		jerr(w, 404, "upload session not found or expired")
 		return
 	}
+	if _, busy := activeUploadSessions.LoadOrStore(dir, true); busy {
+		jerr(w, 409, "upload session busy")
+		return
+	}
+	defer activeUploadSessions.Delete(dir)
 	if m.Updated < time.Now().Add(-uploadSessionTTL).Unix() {
 		os.RemoveAll(dir)
 		jerr(w, 404, "upload session expired")
@@ -353,12 +386,14 @@ func (s *Server) uploadSessionChunk(w http.ResponseWriter, r *http.Request, u co
 		jerr(w, 413, quotaMessage(r))
 		return
 	}
+	atomic.AddInt32(&s.activeWrites, 1)
+	defer atomic.AddInt32(&s.activeWrites, -1)
 	if s.isMoving() {
 		jerr(w, 503, storageMovingMsg)
 		return
 	}
-	atomic.AddInt32(&s.activeWrites, 1)
-	defer atomic.AddInt32(&s.activeWrites, -1)
+	q.mu.Unlock()
+	locked = false
 	part := uploadPart(dir, offset)
 	// An orphaned chunk may survive a crash between data and metadata persistence.
 	_ = os.Remove(part)
@@ -393,6 +428,13 @@ func (s *Server) uploadSessionChunk(w http.ResponseWriter, r *http.Request, u co
 		}
 		return
 	}
+	q.mu.Lock()
+	locked = true
+	if s.storedBytes(q, root) > u.QuotaBytes {
+		os.Remove(part)
+		jerr(w, 413, quotaMessage(r))
+		return
+	}
 	m.Offset += n
 	m.Updated = time.Now().Unix()
 	if err = writeUploadMeta(dir, m); err != nil {
@@ -410,12 +452,22 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 	}
 	q := s.quotaOf(u.Name)
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			q.mu.Unlock()
+		}
+	}()
 	root, dir, m, err := s.sessionFor(u, r.URL.Query().Get("id"))
 	if err != nil {
 		jerr(w, 404, "upload session not found or expired")
 		return
 	}
+	if _, busy := activeUploadSessions.LoadOrStore(dir, true); busy {
+		jerr(w, 409, "upload session busy")
+		return
+	}
+	defer activeUploadSessions.Delete(dir)
 	if m.Updated < time.Now().Add(-uploadSessionTTL).Unix() {
 		os.RemoveAll(dir)
 		jerr(w, 404, "upload session expired")
@@ -434,49 +486,21 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 		jerr(w, 400, "bad destination")
 		return
 	}
-	if m.Backup {
-		if err = mkdirChain(root, folder); err != nil {
-			jerr(w, 400, "bad destination")
-			return
-		}
-	}
-	if fi, e := os.Stat(folder); e != nil || !fi.IsDir() {
-		jerr(w, 400, "bad destination")
-		return
-	}
-	dest := filepath.Join(folder, m.Name)
-	if reserved(root, dest) {
-		jerr(w, 400, reservedNameMsg)
-		return
-	}
-	if fi, e := os.Lstat(dest); e == nil && fi.IsDir() {
-		jerr(w, 409, "A folder with that name exists")
-		return
-	}
-	if m.Backup {
-		if found, ok := s.backupPresent(dest, m.Size, m.MTime); ok {
-			os.RemoveAll(dir)
-			s.invalidate(u.Name)
-			jsonOut(w, 200, map[string]interface{}{"ok": true, "skipped": true, "saved": filepath.Base(found)})
-			return
-		}
-		if _, e := os.Lstat(dest); e == nil {
-			dest = uniqueName(dest)
-		}
-	}
+	atomic.AddInt32(&s.activeWrites, 1)
+	defer atomic.AddInt32(&s.activeWrites, -1)
 	if s.isMoving() {
 		jerr(w, 503, storageMovingMsg)
 		return
 	}
-	atomic.AddInt32(&s.activeWrites, 1)
-	defer atomic.AddInt32(&s.activeWrites, -1)
-	tmp, err := os.CreateTemp(folder, ".upload-*.part")
+	tmp, err := os.CreateTemp(dir, ".upload-*.part")
 	if err != nil {
 		jerr(w, 500, "can't save file")
 		return
 	}
 	done := s.trackTemp(tmp.Name())
 	defer func() { done(); os.Remove(tmp.Name()) }()
+	q.mu.Unlock()
+	locked = false
 	cw, err := s.newContentWriter(tmp)
 	if err != nil {
 		_ = tmp.Close()
@@ -529,6 +553,47 @@ func (s *Server) uploadSessionFinish(w http.ResponseWriter, r *http.Request, u c
 		}
 		return
 	}
+	q.mu.Lock()
+	locked = true
+	if s.storedBytes(q, root) > u.QuotaBytes {
+		jerr(w, 413, quotaMessage(r))
+		return
+	}
+	_, folder, err = s.resolve(u, m.Path)
+	if err != nil {
+		jerr(w, 400, "bad destination")
+		return
+	}
+	if m.Backup {
+		if err = mkdirChain(root, folder); err != nil {
+			jerr(w, 400, "bad destination")
+			return
+		}
+	}
+	if fi, e := os.Stat(folder); e != nil || !fi.IsDir() {
+		jerr(w, 400, "bad destination")
+		return
+	}
+	dest := filepath.Join(folder, m.Name)
+	if reserved(root, dest) {
+		jerr(w, 400, reservedNameMsg)
+		return
+	}
+	if fi, e := os.Lstat(dest); e == nil && fi.IsDir() {
+		jerr(w, 409, "A folder with that name exists")
+		return
+	}
+	if m.Backup {
+		if found, ok := s.backupPresent(dest, m.Size, m.MTime); ok {
+			os.RemoveAll(dir)
+			s.invalidate(u.Name)
+			jsonOut(w, 200, map[string]interface{}{"ok": true, "skipped": true, "saved": filepath.Base(found)})
+			return
+		}
+		if _, e := os.Lstat(dest); e == nil {
+			dest = uniqueName(dest)
+		}
+	}
 	// The session's declared size is already reserved by storedBytes. Under q.mu,
 	// replacing its reservation with the final file cannot consume extra allowance.
 	undo := s.saveVersion(root, dest)
@@ -555,6 +620,10 @@ func (s *Server) uploadSessionCancel(w http.ResponseWriter, r *http.Request, u c
 	_, dir, _, err := s.sessionFor(u, r.URL.Query().Get("id"))
 	if err != nil {
 		jerr(w, 404, "upload session not found")
+		return
+	}
+	if _, busy := activeUploadSessions.Load(dir); busy {
+		jerr(w, 409, "upload session busy")
 		return
 	}
 	if err = os.RemoveAll(dir); err != nil {
